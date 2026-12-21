@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["pakke", "pakke-macros"]
+exclude = ["extras"]
+
+[workspace.package]
+license = "MIT-0"
+repository = "https://github.com/Viterkim/pakke"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+publish = true
+
+[workspace.dependencies]
+pakke-macros = { version = "=0.0.1", path = "pakke-macros" }
+er = { version = "0.13", default-features = false, features = ["macros", "src_locations"] }
+proc-macro-crate = "3.5"
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "3.0", features = ["full", "visit", "visit-mut"] }
+bytemuck = { version = "1", default-features = false }
+arrayvec = { version = "0.7", default-features = false }
+uuid = { version = "1", default-features = false }
+jiff = { version = "1", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

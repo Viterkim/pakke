@@ -1,0 +1,25 @@
+[package]
+name = "pakke-extras"
+version = "0.0.0"
+license = "MIT-0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+pakke = { path = "../pakke" }
+er = "0.13"
+rustix = { version = "1.1", features = ["thread", "time"] }
+
+bincode = "2"
+bitcode = "0.6"
+musli = { version = "0.2", features = ["storage"] }
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+rkyv = "0.8"
+serde = { version = "1", features = ["derive"] }
+wincode = { version = "0.6", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "deny"

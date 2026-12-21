@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+cargo fmt --all --check
+cargo fmt --manifest-path extras/Cargo.toml --check
+
+cargo test --workspace --all-features
+cargo test -p pakke
+
+cargo clippy --workspace --all-features --all-targets -- -D warnings
+cargo clippy -p pakke --lib --no-default-features --features macros -- -D warnings
+cargo clippy -p pakke --lib --all-features --target wasm32-unknown-unknown -- -D warnings
+for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
+    cargo check -p pakke --no-default-features --features macros --target "$target"
+done
+
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
