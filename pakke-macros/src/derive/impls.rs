@@ -1,4 +1,7 @@
-use super::{Member, Shape, Style, parse::field_options};
+use super::{
+    Member, Shape, Style,
+    parse::{check_was, field_options, is_place},
+};
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Fields, ext::IdentExt};
@@ -33,8 +36,11 @@ impl Shape {
                         .map_or_else(|| syn::Member::Unnamed(index.into()), syn::Member::Named),
                     ty: field.ty,
                     skip: false,
+                    secret: false,
                     max_len: None,
                     send_as: None,
+                    missing: None,
+                    was: Vec::new(),
                 };
                 field_options(&field.attrs, &mut member)?;
 
@@ -42,26 +48,21 @@ impl Shape {
             })
             .collect::<syn::Result<Vec<_>>>()?;
 
+        let names = members.iter();
+        let names: Vec<_> = names.map(|member| (member.label(), &*member.was)).collect();
+        check_was(&names)?;
+
+        let mut was = members.iter().flat_map(|member| &member.was);
+        if style == Style::Tuple
+            && let Some(place) = was.find(|name| is_place(name))
+        {
+            return Err(syn::Error::new_spanned(
+                place,
+                "nobody can tell if a file is from before that or from today, so give the fields names first",
+            ));
+        }
+
         Ok(Self { style, members })
-    }
-
-    pub fn restore(
-        &self,
-        prefix: TokenStream,
-        read: impl Fn(usize, &Member) -> TokenStream,
-    ) -> TokenStream {
-        let mut index = 0;
-        let values = self.members.iter().map(|field| {
-            if field.skip {
-                return quote!(::core::default::Default::default());
-            }
-
-            let value = read(index, field);
-            index += 1;
-            value
-        });
-
-        self.construct(prefix, values.collect())
     }
 
     pub fn construct(&self, prefix: TokenStream, values: Vec<TokenStream>) -> TokenStream {

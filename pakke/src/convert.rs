@@ -1,44 +1,105 @@
-use super::{PackedField, PakError, PakReason, Reader, Writer, decode::reserve, opaque_size};
-use alloc::{
-    boxed::Box,
-    string::{String, ToString},
-    vec::Vec,
+use super::{
+    CALL_MEMORY, Encode, Fill, Guard, PackedField, Pak, PakError, Sink, Source, opaque_size,
 };
-use core::{any::type_name, error::Error, fmt::Display, marker::PhantomData, str::FromStr};
+use alloc::{boxed::Box, string::String, vec::Vec};
+use core::{
+    error::Error,
+    fmt::{Display, Write},
+    marker::PhantomData,
+    str::FromStr,
+};
 use er::*;
 
-type Boxed = Box<dyn Error + Send + Sync>;
+pub type Boxed = Box<dyn Error + Send + Sync>;
 
 er_lib_callback! {
     #[diagnostic::on_unimplemented(
-        message = "reading it back can fail with `{Self}`, that's not an error",
+        message = "pakke can't use `{Self}` as an error",
         note = "wrap it in your own type that fails with an `Error` or a `(YourError, String)`",
         note = "in a generic type a pair needs `#[pak(bound = \"T: Display + FromStr<Err = (YourError, String)>\")]` on the type"
     )]
-    trait Reason;
+    pub trait Reason;
 }
 
-pub fn send_vec<T, W>(
-    writer: &mut Writer,
+pub fn send_vec<T, W: Encode, S: Sink>(
+    sink: &mut S,
     values: &[T],
-    mut send: impl FnMut(&mut Writer, &T) -> W,
-) -> Vec<W> {
-    writer.charge(opaque_size::<T>().saturating_mul(values.len()));
-    values.iter().map(|value| send(writer, value)).collect()
+    size: usize,
+    mut send: impl FnMut(&mut S, &T) -> Result<W, PakError>,
+) -> Result<Vec<W>, PakError> {
+    sink.charge(size.saturating_mul(values.len()));
+
+    let mut sent = Vec::with_capacity(values.len());
+    let mut guard = Guard::new(&mut sent, Encode::wipe, sink.is_secret());
+    for value in values {
+        guard.push(send(sink, value)?);
+    }
+
+    guard.disarm();
+    Ok(sent)
 }
 
-pub fn read_vec<T, W>(
-    reader: &mut Reader<'_>,
-    values: Vec<W>,
-    mut read: impl FnMut(&mut Reader<'_>, W) -> Result<T, PakError>,
+pub fn read_vec<'a, T, W: Pak, S: Source<'a>>(
+    source: &mut S,
+    mut values: Vec<W>,
+    wipe: fn(&mut Vec<T>, bool),
+    mut read: impl FnMut(&mut S, W) -> Result<T, PakError>,
 ) -> Result<Vec<T>, PakError> {
-    reader.charge(size_of::<T>().saturating_mul(values.len()))?;
-    let mut result = reserve(values.len())?;
+    let secret = source.is_secret();
+    // Taking a value out leaves its bytes behind, and a field in it can be secret when the list isn't.
+    let mut pending = Guard::new(&mut values, |values, _| values.wipe(true), secret);
+    source
+        .budget()
+        .charge(opaque_size::<T>().saturating_mul(pending.len()))?;
 
-    for value in values {
-        result.push(read(reader, value)?);
+    let mut result = Vec::new();
+    Fill::reserve(&mut result, pending.len())?;
+    let mut converted = Guard::new(&mut result, wipe, secret);
+    pending.reverse();
+    while let Some(value) = pending.pop() {
+        converted.push(read(source, value)?);
     }
+
+    converted.disarm();
     Ok(result)
+}
+
+/// What a reference points at, because the other end has that in the field.
+pub struct Owned<T: ?Sized>(PhantomData<T>);
+impl<T> Owned<T> {
+    pub const SIZE: usize = opaque_size::<T>();
+}
+pub trait Unsized {
+    const SIZE: usize = opaque_size::<String>();
+}
+impl<T: ?Sized> Unsized for Owned<T> {}
+
+/// The field can keep all of what got sent, like a `Box` around a big array, and it only looks like a pointer.
+pub const fn kept<W: Encode>(size: usize) -> usize {
+    W::INLINE.saturating_sub(size)
+}
+
+/// For the call, whatever the field takes. Here it's paid with the row and not one by one.
+pub const fn inline_size(size: usize) -> usize {
+    if size > CALL_MEMORY {
+        size
+    } else {
+        CALL_MEMORY
+    }
+}
+
+/// Counts what [`kept`] says. A value that doesn't fit the budget could be a secret, and nobody else
+/// has it yet.
+pub fn charge<'a, T, W: Pak, S: Source<'a>>(source: &S, value: W) -> Result<W, PakError> {
+    let mut value = value;
+    if let Err(error) = source
+        .budget()
+        .charge(const { kept::<W>(opaque_size::<T>()) })
+    {
+        value.wipe(true);
+        return Err(error);
+    }
+    Ok(value)
 }
 
 pub fn copy<T: PackedField>(value: T) -> T {
@@ -48,19 +109,33 @@ pub fn copy<T: PackedField>(value: T) -> T {
 #[diagnostic::on_unimplemented(
     message = "pakke can't send `{Self}` as `{W}`",
     note = "for String, implement Display on `{Self}`",
-    note = "for other types, implement `Into<{W}>` for `&{Self}` or `Clone + Into<{W}>` for `{Self}`"
+    note = "for other types, implement `Into<{W}>` for `&{Self}` or `Clone + Into<{W}>` for `{Self}`",
+    note = "in a generic type the one for `&{Self}` needs a `#[pak(bound = \"...\")]` on the type. That's `T: Pak + Clone` when your `From` for a `&Thing<T>` asks for a `T: Clone`, and `for<'a> &'a T: Into<{W}>, T: From<{W}>` when the field is the `T`"
 )]
 pub trait ToWire<W, const TEXT: bool> {
-    fn to_wire(&self) -> W;
+    fn to_wire(&self) -> Result<W, PakError>;
 }
 impl<T: Display> ToWire<String, true> for T {
-    fn to_wire(&self) -> String {
-        self.to_string()
+    fn to_wire(&self) -> Result<String, PakError> {
+        #[cfg(not(feature = "zeroize"))]
+        let mut text = String::new();
+        // This could be a secret, and a String leaves a copy behind every time it grows.
+        #[cfg(feature = "zeroize")]
+        let mut text = super::buffer::Text::default();
+
+        if write!(text, "{self}").is_err() {
+            return Err(PakError::new("its Display failed"));
+        }
+
+        #[cfg(feature = "zeroize")]
+        let text = core::mem::take(&mut text.0);
+        Ok(text)
     }
 }
+#[diagnostic::do_not_recommend]
 impl<T: Clone + Into<W>, W> ToWire<W, false> for T {
-    fn to_wire(&self) -> W {
-        self.clone().into()
+    fn to_wire(&self) -> Result<W, PakError> {
+        Ok(self.clone().into())
     }
 }
 
@@ -74,34 +149,22 @@ pub trait FromWire<W, const TEXT: bool, Kind>: Sized {
 }
 impl<T: FromStr<Err: Reason<Kind, Err: Into<Boxed>>>, Kind> FromWire<String, true, Kind> for T {
     fn from_wire(text: String) -> Result<Self, PakError> {
-        match text.parse::<T>() {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                let (error, report) = error.into_parts();
-                let error = error.into();
-                let ty = type_name::<T>();
-                Err(PakReason::Parse { ty, error, report }.into())
-            }
-        }
+        #[cfg(feature = "zeroize")]
+        let text = zeroize::Zeroizing::new(text);
+
+        text.parse().map_err(refused)
     }
 }
 impl<T: TryFrom<W, Error: Reason<Kind, Err: Into<Boxed>>>, W, Kind> FromWire<W, false, Kind> for T {
     fn from_wire(value: W) -> Result<Self, PakError> {
-        match T::try_from(value) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                let (error, report) = error.into_parts();
-                let error = error.into();
-                Err(PakReason::Conversion {
-                    from: type_name::<W>(),
-                    to: type_name::<T>(),
-                    error,
-                    report,
-                }
-                .into())
-            }
-        }
+        T::try_from(value).map_err(refused)
     }
+}
+
+#[cold]
+fn refused<Kind>(error: impl Reason<Kind, Err: Into<Boxed>>) -> PakError {
+    let (error, report) = error.into_user_parts();
+    PakError::refused(error.into(), report)
 }
 
 pub struct SendAs<'a, T, W>(&'a T, PhantomData<W>);
@@ -113,7 +176,7 @@ impl<'a, T, W> SendAs<'a, T, W> {
 impl<T> SendAs<'_, T, String> {
     pub const TEXT: bool = true;
 
-    pub fn send(self) -> String
+    pub fn send(self) -> Result<String, PakError>
     where
         T: ToWire<String, true>,
     {
@@ -129,21 +192,21 @@ impl<T> SendAs<'_, T, String> {
 }
 
 pub trait Borrowed<W> {
-    fn send(self) -> W;
+    fn send(self) -> Result<W, PakError>;
 }
 impl<'a, T, W> Borrowed<W> for SendAs<'a, T, W>
 where
     &'a T: Into<W>,
 {
-    fn send(self) -> W {
-        self.0.into()
+    fn send(self) -> Result<W, PakError> {
+        Ok(self.0.into())
     }
 }
 
-pub trait Owned<T, W> {
+pub trait Cloned<T, W> {
     const TEXT: bool = false;
 
-    fn send(&self) -> W
+    fn send(&self) -> Result<W, PakError>
     where
         T: ToWire<W, false>;
 
@@ -154,8 +217,8 @@ pub trait Owned<T, W> {
         T::from_wire(value)
     }
 }
-impl<T, W> Owned<T, W> for SendAs<'_, T, W> {
-    fn send(&self) -> W
+impl<T, W> Cloned<T, W> for SendAs<'_, T, W> {
+    fn send(&self) -> Result<W, PakError>
     where
         T: ToWire<W, false>,
     {

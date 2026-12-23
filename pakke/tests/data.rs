@@ -2,8 +2,10 @@
 #[cfg(feature = "arrayvec")]
 use arrayvec::{ArrayString, ArrayVec};
 use er::*;
-use pakke::{self as data, Pak};
+use pakke::{self as data, Encode, Pak};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Pak, Debug, PartialEq)]
 struct Row {
@@ -131,6 +133,59 @@ fn wire_fields() {
 }
 
 #[test]
+fn recursive_shape() {
+    mod list {
+        #[derive(pakke::Pak)]
+        pub struct Tree {
+            pub leaves: Vec<Tree>,
+        }
+    }
+    mod shared {
+        #[derive(pakke::Pak)]
+        pub struct Tree {
+            pub leaves: std::rc::Rc<[Tree]>,
+        }
+    }
+
+    assert_eq!(
+        data::shape::<Vec<list::Tree>>(),
+        data::shape::<Vec<shared::Tree>>()
+    );
+}
+
+#[cfg(feature = "zeroize")]
+#[test]
+fn recursive_secret_shape() {
+    mod on_type {
+        #[derive(pakke::Pak, zeroize::Zeroize)]
+        #[pak(secret)]
+        pub struct Tree {
+            pub leaves: Vec<Tree>,
+        }
+        #[derive(pakke::Pak)]
+        pub struct Note {
+            pub tree: Tree,
+        }
+    }
+    mod on_field {
+        #[derive(pakke::Pak, zeroize::Zeroize)]
+        pub struct Tree {
+            pub leaves: Vec<Tree>,
+        }
+        #[derive(pakke::Pak)]
+        pub struct Note {
+            #[pak(secret)]
+            pub tree: Tree,
+        }
+    }
+
+    assert_ne!(
+        data::shape::<on_type::Note>(),
+        data::shape::<on_field::Note>()
+    );
+}
+
+#[test]
 fn borrowed_field() -> ErTest {
     struct Port(u16);
     impl From<&Port> for u32 {
@@ -187,6 +242,297 @@ fn slices() -> ErTest {
 }
 
 #[test]
+fn borrowed_message() -> ErTest {
+    mod sent {
+        #[derive(super::Pak)]
+        pub struct Message<'a> {
+            pub name: &'a str,
+            pub ids: &'a [&'a u64],
+        }
+    }
+    #[derive(Pak)]
+    struct Message {
+        name: String,
+        ids: Vec<u64>,
+    }
+
+    let ids: Vec<u64> = (0..40).collect();
+    let borrowed = sent::Message {
+        name: "hej",
+        ids: &ids.iter().collect::<Vec<_>>(),
+    };
+    let bytes = data::encode(&borrowed).er_test()?;
+    let owned = Message {
+        name: "hej".into(),
+        ids,
+    };
+
+    assert_eq!(bytes, data::encode(&owned).er_test()?);
+    assert_eq!(data::shape::<sent::Message>(), data::shape::<Message>());
+    Ok(())
+}
+
+#[test]
+fn reused_buffer() -> ErTest {
+    #[derive(Pak)]
+    struct Name(#[pak(max_len = 3)] String);
+
+    let mut bytes = b"tag".to_vec();
+    assert_reason(
+        data::encode_into(&mut bytes, &Name("too long".into())),
+        "PakReason::MaxLen",
+    );
+    data::encode_into(&mut bytes, &Name("hej".into())).er_test()?;
+
+    assert_eq!(bytes, b"tag\x03hej");
+    Ok(())
+}
+
+#[test]
+fn older_version() -> ErTest {
+    mod old {
+        #[derive(super::Pak, Clone)]
+        pub struct Save {
+            pub theme: String,
+            pub level: u16,
+            pub names: Vec<String>,
+        }
+    }
+    #[derive(Pak, Debug, PartialEq)]
+    struct Save {
+        names: Vec<String>,
+        #[pak(default = 80)]
+        volume: u8,
+        level: Option<u32>,
+    }
+
+    let save = old::Save {
+        theme: "dark".into(),
+        level: 300,
+        names: vec!["hej".into()],
+    };
+    // Tables have their own way of reading, so both.
+    let saves = vec![save; 40];
+    let bytes = data::encode(&(&saves[..1], &saves)).er_test()?;
+    let shape = data::shape::<(Vec<old::Save>, Vec<old::Save>)>();
+    let ((one, all), changes) =
+        data::decode_from::<(Vec<Save>, Vec<Save>)>(&shape, &bytes).er_test()?;
+
+    let new = Save {
+        names: vec!["hej".into()],
+        volume: 80,
+        level: Some(300),
+    };
+    assert_eq!(one, [new]);
+    assert!(all.iter().all(|save| *save == one[0]));
+    assert_eq!(changes.gone, ["tuple.0.theme", "tuple.1.theme"]);
+    Ok(())
+}
+
+#[test]
+fn typed_id() -> ErTest {
+    struct Channel;
+    struct Server;
+
+    #[derive(Pak)]
+    struct Id<T> {
+        value: u64,
+        #[pak(skip)]
+        of: std::marker::PhantomData<T>,
+    }
+
+    let id = Id::<Channel> {
+        value: 7,
+        of: std::marker::PhantomData,
+    };
+    let (shape, bytes) = (data::shape::<Id<Channel>>(), data::encode(&id).er_test()?);
+    let other = data::decode_from::<Id<Server>>(&shape, &bytes);
+    assert!(other.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn was_another_name() -> ErTest {
+    mod old {
+        #[derive(super::Pak)]
+        pub struct Save {
+            pub volume: u8,
+            pub speed: Kmh,
+            pub theme: Theme,
+        }
+        #[derive(super::Pak)]
+        pub struct Kmh(pub u8);
+        #[derive(super::Pak)]
+        pub enum Theme {
+            Dark,
+            Neon,
+        }
+    }
+    #[derive(Pak, Debug, PartialEq)]
+    struct Save {
+        speed: Speed,
+        #[pak(was = "volume")]
+        loudness: u8,
+        theme: Theme,
+    }
+    #[derive(Pak, Debug, PartialEq)]
+    #[pak(was = "Kmh")]
+    struct Speed(u8);
+    #[derive(Pak, Debug, PartialEq)]
+    enum Theme {
+        #[pak(was = "Neon")]
+        Pink,
+        Dark,
+    }
+
+    let old = old::Save {
+        volume: 80,
+        speed: old::Kmh(30),
+        theme: old::Theme::Neon,
+    };
+    let bytes = data::encode(&old).er_test()?;
+    let (save, changes) =
+        data::decode_from::<Save>(&data::shape::<old::Save>(), &bytes).er_test()?;
+
+    let same = Save {
+        speed: Speed(30),
+        loudness: 80,
+        theme: Theme::Pink,
+    };
+    assert_eq!(save, same);
+    assert!(changes.new.is_empty() && changes.gone.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn only_the_name_changed() -> ErTest {
+    #[derive(Pak)]
+    struct Kmh(f32);
+    #[derive(Pak)]
+    struct Mph(f32);
+
+    let bytes = data::encode(&[Kmh(30.0)]).er_test()?;
+    let read = data::decode_from::<[Mph; 1]>(&data::shape::<[Kmh; 1]>(), &bytes);
+    assert!(read.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn shorter_tuple() -> ErTest {
+    mod old {
+        #[derive(super::Pak)]
+        pub struct Stats(pub u8, pub u8, pub u8);
+    }
+    #[derive(Pak)]
+    struct Stats(u8, u8);
+
+    let bytes = data::encode(&old::Stats(100, 50, 25)).er_test()?;
+    let read = data::decode_from::<Stats>(&data::shape::<old::Stats>(), &bytes);
+    assert!(read.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn same_last_name() -> ErTest {
+    macro_rules! id {
+        ($module:ident: $ty:ty) => {
+            mod $module {
+                use pakke::{Encode, Pak, PakError, Reader, Writer};
+
+                pub struct Id(pub $ty);
+                impl Encode for Id {
+                    fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
+                        writer.write(&self.0)
+                    }
+                }
+                impl Pak for Id {
+                    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
+                        reader.read().map(Self)
+                    }
+                }
+            }
+        };
+    }
+    id!(user: (u8, u8));
+    id!(host: u8);
+
+    #[derive(Pak)]
+    struct Old {
+        user: user::Id,
+        name: String,
+        host: host::Id,
+    }
+    #[derive(Pak)]
+    struct New {
+        name: String,
+        host: host::Id,
+    }
+
+    let old = Old {
+        user: user::Id((3, 3)),
+        name: "ab".into(),
+        host: host::Id(7),
+    };
+    let bytes = data::encode(&old).er_test()?;
+    // Skipping the user the way a host gets read would leave a byte of it for the name.
+    let read = data::decode_from::<New>(&data::shape::<Old>(), &bytes);
+    assert!(read.is_err());
+
+    Ok(())
+}
+
+#[test]
+fn gone_variant() -> ErTest {
+    mod old {
+        #[derive(super::Pak, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Theme {
+            Dark,
+            Neon,
+        }
+    }
+    #[derive(Pak, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    #[pak(default)]
+    enum Theme {
+        #[default]
+        Light,
+        Dark,
+    }
+    fn shared<T: Send + Sync>(value: T) -> T {
+        value
+    }
+
+    let shape = data::shape::<Vec<old::Theme>>();
+    let list = shared(data::old_shape::<Vec<Theme>>(&shape).er_test()?);
+    let bytes = data::encode(&vec![old::Theme::Dark, old::Theme::Neon]).er_test()?;
+    let (themes, changes) = list.decode(&bytes).er_test()?;
+    assert_eq!(themes, [Theme::Dark, Theme::Light]);
+    assert_eq!(changes.gone, ["Theme::Neon"]);
+
+    #[derive(Pak)]
+    enum Dark {
+        Dark,
+    }
+    let one = data::old_shape::<Dark>(&data::shape::<old::Theme>()).er_test()?;
+    let dark = data::encode(&old::Theme::Dark).er_test()?;
+    let neon = data::encode(&old::Theme::Neon).er_test()?;
+    assert!(one.decode(&dark).is_ok());
+    assert!(one.decode(&neon).is_err());
+
+    // Light could already be in there, so it's no use in a key.
+    let shape = data::shape::<BTreeSet<old::Theme>>();
+    let set = data::old_shape::<BTreeSet<Theme>>(&shape).er_test()?;
+    let dark = data::encode(&BTreeSet::from([old::Theme::Dark])).er_test()?;
+    let neon = data::encode(&BTreeSet::from([old::Theme::Neon])).er_test()?;
+    assert!(set.decode(&dark).is_ok());
+    assert!(set.decode(&neon).is_err());
+    Ok(())
+}
+
+#[test]
 fn text_field() {
     #[derive(Debug, PartialEq)]
     struct Id(u32);
@@ -219,11 +565,12 @@ fn conditional_fields() {
 
     #[derive(Debug, PartialEq)]
     struct Word<const N: usize>(u8);
-    impl Pak for Word<2> {
+    impl Encode for Word<2> {
         fn encode_data(&self, writer: &mut data::Writer) -> Result<(), data::PakError> {
             writer.write(&self.0)
         }
-
+    }
+    impl Pak for Word<2> {
         fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
             reader.read().map(Self)
         }
@@ -371,9 +718,9 @@ fn self_projection() -> ErTest {
 fn constants_in_scope() {
     const tag: u8 = 5;
     const error: u8 = 6;
-    const __pakke_serializer: u8 = 7;
-    const __pakke_deserializer: u8 = 8;
-    const __pakke_writer: u8 = 9;
+    const __pakke_sink: u8 = 7;
+    const __pakke_source: u8 = 8;
+    const __pakke_tag: u8 = 9;
     const __pakke_field_1: u8 = 10;
 
     #[derive(Pak, Debug, PartialEq)]
@@ -384,9 +731,9 @@ fn constants_in_scope() {
     roundtrip(Value::Sample([
         tag,
         error,
-        __pakke_serializer,
-        __pakke_deserializer,
-        __pakke_writer,
+        __pakke_sink,
+        __pakke_source,
+        __pakke_tag,
         __pakke_field_1,
     ]));
 }
@@ -394,12 +741,12 @@ fn constants_in_scope() {
 #[test]
 #[allow(non_upper_case_globals)]
 fn constants_in_type_macro() {
-    const __pakke_serializer: usize = 1;
-    const __pakke_deserializer: usize = 2;
+    const __pakke_sink: usize = 1;
+    const __pakke_source: usize = 2;
 
     macro_rules! bytes {
         () => {
-            [u8; __pakke_serializer + __pakke_deserializer]
+            [u8; __pakke_sink + __pakke_source]
         };
     }
 
@@ -520,9 +867,22 @@ fn values() -> ErTest {
 }
 
 #[test]
-fn columns() {
+fn tables() {
     #[derive(Pak, Debug, PartialEq)]
     struct Id(u32);
+
+    #[derive(Debug, PartialEq)]
+    struct Handwritten(u8);
+    impl Encode for Handwritten {
+        fn encode_data(&self, writer: &mut data::Writer) -> Result<(), data::PakError> {
+            writer.write(&self.0)
+        }
+    }
+    impl Pak for Handwritten {
+        fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
+            reader.read().map(Self)
+        }
+    }
 
     #[derive(Pak, Debug, PartialEq)]
     struct Member {
@@ -534,42 +894,128 @@ fn columns() {
         #[pak(skip)]
         cache: u8,
         jump: u64,
+        status: Choice,
+        friend: Option<Box<Id>>,
+        tags: Vec<(u8, String)>,
+        position: [f32; 3],
+        key: [u8; 32],
+        code: Box<[u8; 4]>,
+        grid: [[u8; 7]; 9],
+        scores: BTreeMap<u8, i16>,
+        codec: Handwritten,
+        balance: i128,
     }
 
-    for count in [15, 16, 17, 1000] {
-        let member = |id| Member {
-            id: Id(id),
-            name: id.to_string(),
-            online: id % 3 == 0,
-            delta: -i64::from(id),
-            cache: 0,
-            jump: if id == 7 { u64::MAX } else { 0 },
-        };
+    let member = |id: u32| Member {
+        id: Id(id),
+        name: id.to_string(),
+        online: id.is_multiple_of(3),
+        delta: -i64::from(id),
+        cache: 0,
+        jump: if id == 7 { u64::MAX } else { 0 },
+        status: match id % 4 {
+            0 => Choice::Empty,
+            1 => Choice::Text("away".into()),
+            2 => Choice::Count(id.into()),
+            _ => Choice::Named { value: id as u8 },
+        },
+        friend: id.is_multiple_of(5).then(|| Box::new(Id(id + 1))),
+        tags: (0..id % 11).map(|tag| (tag as u8, "tag".into())).collect(),
+        position: [id as f32, 0.5, -1.0],
+        key: [id as u8; 32],
+        code: Box::new([id as u8; 4]),
+        grid: [[id as u8; 7]; 9],
+        scores: BTreeMap::from([(id as u8, -3)]),
+        codec: Handwritten(id as u8),
+        balance: -i128::from(id),
+    };
 
+    for count in [31, 32, 64, 65, 4097] {
         roundtrip((0..count).map(member).collect::<Vec<_>>());
         roundtrip((0..count).map(member).collect::<VecDeque<_>>());
+        roundtrip(
+            (0..count)
+                .zip((0..).map(member))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        roundtrip((0..count).collect::<HashSet<_>>());
+    }
+
+    let members: Vec<_> = (0..32).map(member).collect();
+    let text = data::explain(&members).unwrap();
+    assert!(!text.contains("\noffset "), "{text}");
+}
+
+#[test]
+fn number_lists() {
+    for count in [16, 64, 129, 200] {
+        let mixed = |index: u64| index.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let numbers = |number: fn(u64) -> u64| (0..count).map(number).collect::<Vec<_>>();
+
+        for numbers in [
+            numbers(|_| u64::MAX),
+            numbers(|index| u64::MAX - index * 37 % 71),
+            numbers(|index| index % 3),
+            numbers(|index| index % 6),
+            numbers(|index| 1000 - index * 5),
+            numbers(|index| if index == 5 { 1 << 40 } else { index % 2 }),
+            (0..count).map(mixed).collect(),
+        ] {
+            roundtrip(numbers.iter().map(|&n| n as u8).collect::<Vec<_>>());
+            roundtrip(numbers.iter().map(|&n| n as i16).collect::<Vec<_>>());
+            roundtrip(numbers.iter().map(|&n| n as i64).collect::<Vec<_>>());
+            roundtrip(numbers.iter().map(|&n| [n as u32; 3]).collect::<Vec<_>>());
+            roundtrip(numbers.iter().map(|&n| n as f64).collect::<Vec<_>>());
+            roundtrip(numbers);
+        }
     }
 }
 
 #[test]
-fn large_rows_in_several_lists() {
-    #[derive(Pak, Debug, PartialEq)]
+fn more_memory_than_bytes() -> ErTest {
+    #[derive(Pak, Clone, Debug, PartialEq)]
     struct Row {
         on: bool,
         #[pak(skip)]
-        cache: [u64; 16],
+        cache: [u64; 32],
     }
 
-    let list = || {
-        (0..60_000)
-            .map(|_| Row {
-                on: true,
-                cache: [0; 16],
-            })
-            .collect::<Vec<_>>()
+    let row = Row {
+        on: true,
+        cache: [0; 32],
     };
+    let rows = vec![row; 80_000];
+    roundtrip([rows.clone(), rows.clone()]);
 
-    roundtrip([list(), list(), list(), list()]);
+    let boxes: Vec<_> = rows.into_iter().map(Box::new).collect();
+    let bytes = data::encode(&boxes).er_test()?;
+    assert_eq!(data::decode::<Vec<Box<Row>>>(&bytes).er_test()?, boxes);
+
+    let padding = bytes.iter().rev().take_while(|&&byte| byte == 0).count();
+    let decoded = data::decode::<Vec<Box<Row>>>(&bytes[..bytes.len() - padding]);
+    assert_reason(decoded, "PakReason::TooMuchMemory");
+
+    let strings = data::encode(&vec![String::new(); 300_000]).er_test()?;
+    let shared = data::encode(&vec![Rc::<str>::from(""); 300_000]).er_test()?;
+    assert!(strings == shared);
+
+    Ok(())
+}
+
+#[test]
+fn borrowed_alignment() -> ErTest {
+    #[derive(Pak, Clone, Copy)]
+    #[repr(align(64))]
+    struct Line(u8);
+    #[derive(Pak, Clone)]
+    struct Slot<T>(T, u8);
+
+    let line = Line(1);
+    let borrowed = data::encode(&vec![Slot(&line, 2); 100_000]).er_test()?;
+    let owned = data::encode(&vec![Slot(line, 2); 100_000]).er_test()?;
+    assert!(borrowed == owned);
+
+    Ok(())
 }
 
 #[test]
@@ -581,26 +1027,11 @@ fn float_arrays() -> ErTest {
     let decoded = data::decode::<[f64; 2]>(&bytes).er_test()?;
     assert_eq!(decoded.map(f64::to_bits), values.map(f64::to_bits));
 
-    struct Partial(u8);
-    impl Pak for Partial {
-        fn encode_data(&self, _: &mut data::Writer) -> Result<(), data::PakError> {
-            Ok(())
-        }
-
-        fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
-            assert!(reader.read::<[f32; 2]>().is_err());
-            reader.byte().map(Self)
-        }
-    }
-
-    assert_eq!(data::decode::<Partial>(&[0, 0, 0, 0, 85]).er_test()?.0, 85);
     Ok(())
 }
 
 #[test]
-fn representation() -> ErTest {
-    use WithCache::{Empty, Named, Tuple};
-
+fn enum_values_are_indexes() -> ErTest {
     #[derive(Pak, Debug, PartialEq)]
     #[repr(u8)]
     enum State {
@@ -611,15 +1042,12 @@ fn representation() -> ErTest {
     assert_eq!(data::encode(&State::Closed).er_test()?, [1]);
     assert_eq!(data::decode::<State>(&[0]).er_test()?, State::Ready);
 
-    for byte in 0..=u8::MAX {
-        let bits: [bool; 8] = std::array::from_fn(|bit| byte & (1 << bit) != 0);
-        assert_eq!(data::decode::<Vec<bool>>(&[2, byte, 1]).er_test()?, bits);
-    }
+    Ok(())
+}
 
-    let signed = vec![-128i8, -1, 0, 127];
-    let encoded = [4, 128, 255, 0, 127];
-    assert_eq!(data::encode(&signed).er_test()?, encoded);
-    assert_eq!(data::decode::<Vec<i8>>(&encoded).er_test()?, signed);
+#[test]
+fn skipped_fields() -> ErTest {
+    use WithCache::{Empty, Named, Tuple};
 
     let borrowed = BorrowedCache {
         value: 31,
@@ -687,165 +1115,236 @@ fn assert_reason<T>(result: Result<T, (data::PakError, String)>, reason: &str) {
 }
 
 #[test]
+fn unsorted_map() {
+    let bytes = data::encode(&vec![(3u8, 1u8), (1, 2), (3, 5)]).unwrap();
+    let map = data::decode::<BTreeMap<u8, u8>>(&bytes).unwrap();
+    assert_eq!(map, BTreeMap::from([(1, 2), (3, 5)]));
+}
+
+#[test]
 fn nested_budget() {
     struct Envelope;
 
-    impl Pak for Envelope {
-        const MEMORY: usize = 8 << 20;
+    impl Encode for Envelope {
+        const MEMORY: usize = 16 << 20;
 
         fn encode_data(&self, _: &mut data::Writer) -> Result<(), data::PakError> {
             Ok(())
         }
-
+    }
+    impl Pak for Envelope {
         fn decode_data(_: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
-            data::decode::<u8>(&[1])?;
+            data::decode::<Box<u8>>(&[1])?;
             Ok(Self)
         }
     }
 
     assert_reason(data::decode::<Envelope>(&[]), "PakReason::TooMuchMemory");
-    data::decode::<u8>(&[1]).unwrap();
+    data::decode::<Box<u8>>(&[1]).unwrap();
 }
 
 #[test]
+fn converted_memory() {
+    struct Page(Box<[u8; 16384]>);
+    impl From<&Page> for [u8; 16384] {
+        fn from(page: &Page) -> Self {
+            *page.0
+        }
+    }
+    impl From<[u8; 16384]> for Page {
+        fn from(bytes: [u8; 16384]) -> Self {
+            Self(Box::new(bytes))
+        }
+    }
+
+    #[derive(Pak)]
+    struct Paged {
+        #[pak(as = [u8; 16384])]
+        page: Page,
+    }
+
+    let pages = data::decode::<Vec<Paged>>(&[0xc9, 0xa4, 2, 0]);
+    assert_reason(pages.map(|_| ()), "PakReason::TooMuchMemory");
+}
+
+#[test]
+fn nested_memory() {
+    #[derive(Debug, PartialEq)]
+    struct Letter(Vec<u8>);
+
+    impl Encode for Letter {
+        fn encode_data(&self, writer: &mut data::Writer) -> Result<(), data::PakError> {
+            writer.write(&data::encode(&self.0)?)
+        }
+    }
+    impl Pak for Letter {
+        fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
+            Ok(Self(data::decode(&reader.read::<Vec<u8>>()?)?))
+        }
+    }
+
+    roundtrip([1, 2, 3, 4, 5].map(|_| Letter(vec![0; 500_000])));
+}
+
+#[test]
+fn nested_later() {
+    #[derive(Debug, PartialEq)]
+    struct Later(Vec<u8>);
+
+    impl Encode for Later {
+        fn encode_data(&self, writer: &mut data::Writer) -> Result<(), data::PakError> {
+            data::encode(&vec![0u8; 20_000_000])?;
+            writer.write(&self.0)
+        }
+    }
+    impl Pak for Later {
+        fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
+            reader.read().map(Self)
+        }
+    }
+
+    roundtrip(Later(vec![1, 2, 3]));
+}
+
+#[test]
+fn big_levels() {
+    struct Link;
+    #[derive(Pak)]
+    struct Big([u8; 4096], Link);
+
+    impl Encode for Link {
+        fn encode_data(&self, _: &mut data::Writer) -> Result<(), data::PakError> {
+            Ok(())
+        }
+    }
+    impl Pak for Link {
+        fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
+            reader.read::<Big>().map(|big| big.1)
+        }
+    }
+
+    let decoded = data::decode::<Big>(&[0; 4096 * 40]);
+    assert_reason(decoded, "PakReason::TooDeep");
+}
+
+#[test]
+fn nested_depth() {
+    static DEPTH: AtomicUsize = AtomicUsize::new(0);
+    struct Envelope;
+
+    impl Encode for Envelope {
+        fn encode_data(&self, _: &mut data::Writer) -> Result<(), data::PakError> {
+            data::encode(self)?;
+            Ok(())
+        }
+    }
+    impl Pak for Envelope {
+        fn decode_data(_: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
+            DEPTH.fetch_add(1, Ordering::Relaxed);
+            data::decode::<Self>(&[])?;
+            Ok(Self)
+        }
+    }
+
+    assert_reason(data::decode::<Envelope>(&[]), "PakReason::TooDeep");
+    assert_eq!(DEPTH.load(Ordering::Relaxed), 128);
+    assert_reason(data::encode(&Envelope), "PakReason::TooDeep");
+}
+
+#[test]
+#[cfg_attr(target_family = "wasm", ignore = "it starts a thread")]
 fn big_boxes() {
     #[derive(Pak)]
     #[allow(dead_code, clippy::large_enum_variant)]
-    enum Pixels {
+    enum Pixels<const N: usize> {
         Empty,
-        Full([u8; 64 << 10]),
+        Full([u8; N]),
     }
 
     #[derive(Pak)]
-    struct Layer {
-        _pixels: Pixels,
-        _next: Option<Box<Layer>>,
+    struct Layer<const N: usize> {
+        _pixels: Pixels<N>,
+        _next: Option<Box<Layer<N>>>,
     }
 
-    // Debug builds keep a lot more copies on the stack.
+    let bytes = [[0, 1].repeat(62), vec![0, 0]].concat();
+    assert_reason(data::decode::<Layer<4000>>(&bytes), "PakReason::TooDeep");
+
+    // Debug builds need more than a test thread for one this big.
     let thread = std::thread::Builder::new().stack_size(8 << 20);
-    let decode = || {
-        let bytes = [[0, 1].repeat(62), vec![0, 0]].concat();
-        assert_reason(data::decode::<Layer>(&bytes), "PakReason::TooDeep");
+    let decode = move || {
+        let decoded = data::decode::<Layer<{ 64 << 10 }>>(&bytes);
+        assert_reason(decoded, "PakReason::TooDeep");
     };
     thread.spawn(decode).unwrap().join().unwrap();
 }
 
 #[test]
-fn skipped_enum_memory() {
-    #[derive(Pak)]
-    enum Cached<T> {
-        Empty,
-        Value {
-            #[pak(skip)]
-            _cache: T,
-        },
-    }
-
-    type Row = Cached<[u64; 32]>;
-
-    let count = 40_000;
-    let bytes = data::encode(&vec![0_u8; count]).unwrap();
-
-    let rows = data::decode::<Vec<Row>>(&bytes).unwrap();
-    let encoded = data::encode(&rows);
-    #[cfg(target_pointer_width = "64")]
-    assert_eq!(encoded.unwrap(), bytes);
-    #[cfg(target_pointer_width = "32")]
-    assert_reason(encoded, "PakReason::TooMuchMemory");
-    drop(rows);
-
-    assert_eq!(data::decode::<Vec<Box<Row>>>(&bytes).unwrap().len(), count);
-}
-
-#[test]
-fn bounds() -> ErTest {
+fn too_deep() {
     let mut node = Node { next: None };
     for _ in 0..140 {
         node = Node {
             next: Some(Box::new(node)),
         };
     }
+    assert_reason(data::encode(&node), "PakReason::TooDeep");
 
     let bytes = [[1; 140].as_slice(), &[0]].concat();
-    assert_reason(data::encode(&node), "PakReason::TooDeep");
     assert_reason(data::decode::<Node>(&bytes), "PakReason::TooDeep");
+}
 
-    for count in [0, 1, 100, 500] {
-        roundtrip(vec![(); count]);
+// An overflow kills the whole test run.
+#[test]
+fn deep_enums() -> ErTest {
+    #[derive(Pak, Clone)]
+    enum One<T> {
+        One(T),
     }
-    for count in [0, 1, 20, 50] {
-        let values = (0..count).map(|_| (Unit, ((), Unit))).collect::<Vec<_>>();
-        roundtrip(values);
+    type Four<T> = One<One<One<One<T>>>>;
+    #[derive(Pak, Clone)]
+    struct Link(Four<Four<Option<Box<Link>>>>);
+
+    let link = |next| {
+        let four = One::One(One::One(One::One(One::One(next))));
+        Link(One::One(One::One(One::One(One::One(four)))))
+    };
+    let mut links = vec![link(None); 32];
+    let mut bytes = Vec::new();
+    while let Ok(deeper) = data::encode(&links) {
+        bytes = deeper;
+        links[0] = link(Some(Box::new(links[0].clone())));
     }
-
-    roundtrip(vec![Ok::<[(); 349], ()>([(); 349]); 2]);
-
-    #[derive(Pak)]
-    struct Pointers(Box<()>, Vec<String>);
-
-    assert_eq!(<Box<()>>::MEMORY, 8);
-    assert_eq!(Pointers::MEMORY, 32);
-
-    let rows = (0..40_000)
-        .map(|_| {
-            Box::new(Local {
-                _cache: [0_u64; 32],
-            })
-        })
-        .collect::<Vec<_>>();
-    assert_reason(
-        data::encode(&(vec![7u8; 1024], rows)),
-        "PakReason::TooMuchMemory",
-    );
-
-    let bytes = [0xe8, 0x07];
-
-    let values = vec![(); 1_000];
-    assert_reason(data::decode::<Vec<()>>(&bytes), "PakReason::TooManyValues");
-    assert_reason(data::encode(&values), "PakReason::TooManyValues");
-
-    let values = (0..1_000).map(|_| (Unit, ((), Unit))).collect::<Vec<_>>();
-    assert_reason(
-        data::decode::<Vec<(Unit, ((), Unit))>>(&bytes),
-        "PakReason::TooManyValues",
-    );
-    assert_reason(data::encode(&values), "PakReason::TooManyValues");
-    assert_reason(
-        data::encode(&vec![(); usize::MAX]),
-        "PakReason::TooManyValues",
-    );
-
-    let encoded_count = [0xff, 0xff, 0xff, 0xff, 0x0f];
-    assert_reason(
-        data::decode::<Vec<()>>(&encoded_count),
-        "PakReason::TooManyValues",
-    );
-    assert_reason(
-        data::decode::<Vec<String>>(&encoded_count),
-        "PakReason::Truncated",
-    );
-    assert_reason(data::decode::<bool>(&[7]), "PakReason::InvalidBool(7)");
-    assert_reason(data::decode::<char>(&[255]), "PakReason::Truncated");
-    let (error, _) = er_assert_err!(data::decode::<String>(&[1, 255]));
-    assert!(er_new!(error).er_contains::<std::str::Utf8Error>());
-
-    assert_reason(data::decode::<Choice>(&[255]), "PakReason::Truncated");
-    assert_reason(
-        data::decode::<Vec<bool>>(&encoded_count),
-        "PakReason::Truncated",
-    );
-    assert_reason(
-        data::decode::<Vec<bool>>(&[1, 0]),
-        "PakReason::MissingEndBit",
-    );
-    assert_reason(data::decode::<[bool; 1]>(&[2]), "PakReason::NonzeroPadding");
-    assert_reason(
-        data::decode::<Vec<f64>>(&[1, 0]),
-        "PakReason::IncompleteFixed",
-    );
+    data::decode::<Vec<Link>>(&bytes).er_test()?;
 
     Ok(())
+}
+
+#[test]
+fn empty_values() {
+    for count in [0, 1, 8, 1000] {
+        roundtrip(vec![(); count]);
+        roundtrip((0..count).map(|_| (Unit, ((), Unit))).collect::<Vec<_>>());
+    }
+    roundtrip(vec![Ok::<[(); 349], ()>([(); 349]); 9]);
+
+    let many = [0xff, 0xff, 0xff, 0xff, 0x0f];
+    assert_reason(data::decode::<Vec<()>>(&many), "PakReason::TooMuchMemory");
+
+    let arrays = data::decode::<Vec<[(); 10_000]>>(&[0x81, 0x40]);
+    assert_reason(arrays, "PakReason::TooMuchMemory");
+}
+
+#[test]
+fn garbage() {
+    assert_reason(data::decode::<bool>(&[7]), "got: Some(7)");
+    assert_reason(data::decode::<char>(&[255]), "PakReason::Truncated");
+    assert_reason(data::decode::<String>(&[1, 255]), "UTF8");
+    assert_reason(data::decode::<Choice>(&[255]), "got: Some(255)");
+    assert_reason(data::decode::<[bool; 1]>(&[2]), "unused bits");
+
+    // 8 numbers and no column has a header like that.
+    assert_reason(data::decode::<Vec<u32>>(&[17, 255]), "got: Some(255)");
+    assert_reason(data::decode::<Vec<String>>(&[17]), "PakReason::Truncated");
 }
 
 #[derive(Debug, PartialEq, Eq, Pak)]
@@ -888,6 +1387,7 @@ fn peer() {
 }
 
 #[test]
+#[cfg_attr(target_family = "wasm", ignore = "its time starts in 1970")]
 fn snapshot() {
     #[cfg(feature = "jiff")]
     use jiff::{
@@ -1001,11 +1501,152 @@ fn bad_path_and_nanos() {
 
 #[cfg(feature = "arrayvec")]
 #[test]
+fn arrayvec_as_list() {
+    roundtrip(ArrayVec::from([true, false]));
+    roundtrip(ArrayVec::from([7u16; 5000]));
+    assert_eq!(
+        data::encode(&ArrayVec::from([7u16; 5000])).unwrap(),
+        data::encode(&vec![7u16; 5000]).unwrap()
+    );
+    roundtrip((vec![(); 2_000_000], ArrayVec::from([1u8; 9])));
+}
+
+#[cfg(feature = "arrayvec")]
+#[test]
 fn arrayvec_capacity() {
     let bytes = data::encode(&ArrayVec::from([1u8, 2])).unwrap();
     let decoded = data::decode::<ArrayVec<u8, 1>>(&bytes);
 
     assert_reason(decoded, "PakReason::MaxLen");
+}
+
+#[cfg(feature = "zeroize")]
+#[test]
+fn secret() {
+    #[derive(Pak, Debug, PartialEq)]
+    struct Login {
+        #[pak(secret)]
+        key: String,
+    }
+
+    let login = Login {
+        key: "hunter2".into(),
+    };
+    let text = data::explain(&login).unwrap();
+    assert!(!text.contains("hunter2"), "{text}");
+
+    #[derive(Pak)]
+    enum ToServer {
+        Chat(String),
+        Login(Login),
+    }
+
+    let mut bytes = data::encode(&ToServer::Login(login)).unwrap();
+    bytes[0] = 0;
+    let text = data::explain_bytes::<ToServer>(&bytes);
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
+#[cfg(feature = "zeroize")]
+#[cfg_attr(target_family = "wasm", ignore = "it has no files")]
+#[test]
+fn broken_secret() {
+    #[derive(zeroize::Zeroize)]
+    struct Key(String);
+    impl Encode for Key {
+        fn encode_data(&self, writer: &mut data::Writer) -> Result<(), data::PakError> {
+            writer.write(&self.0)
+        }
+    }
+    impl Pak for Key {
+        fn decode_data(_: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
+            Err(data::PakError::new("no key fits"))
+        }
+    }
+
+    #[derive(Pak)]
+    struct Login {
+        id: u8,
+        #[pak(secret)]
+        key: Key,
+    }
+
+    let logins: Vec<_> = (0..40)
+        .map(|id| Login {
+            id,
+            key: Key("hunter2".into()),
+        })
+        .collect();
+    let file = std::env::temp_dir().join(format!("pakke-secret-{}", std::process::id()));
+    // It wrote a new file, so it always panics.
+    let _ = std::panic::catch_unwind(|| data::assert_bytes(&file, &logins));
+
+    let text = std::fs::read_to_string(&file).unwrap();
+    let _ = std::fs::remove_file(&file);
+    assert!(!text.contains("68 75 6e 74"), "{text}");
+}
+
+// Nobody tells a `[Key; 2]` that its `Key` has a `Zeroize`, so the derive has to.
+#[cfg(feature = "zeroize")]
+#[test]
+fn half_read_secret() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WIPED: AtomicUsize = AtomicUsize::new(0);
+
+    struct Key(u8);
+    impl zeroize::Zeroize for Key {
+        fn zeroize(&mut self) {
+            WIPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    impl Encode for Key {
+        fn encode_data(&self, writer: &mut data::Writer) -> Result<(), data::PakError> {
+            writer.write(&self.0)
+        }
+    }
+    impl Pak for Key {
+        fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
+            match reader.read()? {
+                0 => Err(data::PakError::new("no key fits")),
+                key => Ok(Self(key)),
+            }
+        }
+    }
+
+    #[derive(Pak)]
+    struct Login {
+        #[pak(secret)]
+        keys: [(Key, Key); 2],
+    }
+
+    let bytes = data::encode(&Login {
+        keys: [(Key(1), Key(2)), (Key(3), Key(0))],
+    });
+    assert!(data::decode::<Login>(&bytes.unwrap()).is_err());
+    assert_eq!(WIPED.load(Ordering::Relaxed), 3);
+}
+
+#[cfg(feature = "zeroize")]
+#[test]
+fn secret_type_and_field() -> ErTest {
+    #[derive(Pak, Debug, PartialEq)]
+    #[pak(secret)]
+    struct Key([u8; 4]);
+
+    #[derive(Pak, Debug, PartialEq)]
+    struct Login {
+        #[pak(secret)]
+        key: Key,
+    }
+
+    let login = Login { key: Key([7; 4]) };
+    assert_eq!(
+        data::encode(&login).er_test()?,
+        data::encode(&login.key).er_test()?
+    );
+    roundtrip(login);
+
+    Ok(())
 }
 
 #[test]
@@ -1060,11 +1701,12 @@ fn handwritten_codec_report() -> ErTest {
 
     struct Slot;
 
-    impl Pak for Slot {
+    impl Encode for Slot {
         fn encode_data(&self, _: &mut data::Writer) -> Result<(), data::PakError> {
             Err((SlotError(4), "device refused the slot".into()).into())
         }
-
+    }
+    impl Pak for Slot {
         fn decode_data(_: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
             Err((SlotError(4), "device refused the slot".into()).into())
         }

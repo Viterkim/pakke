@@ -23,7 +23,7 @@ fn bytes(value: impl Pak, expected: &[u8]) -> ErResult<(), BytesErr> {
     assert_eq!(
         encode(&value).er(())?,
         expected,
-        "Changing the format? Update pakke/docs/format.md, FORMAT in pakke/src/impls.rs and these bytes."
+        "Changing the format? Update pakke/docs/format.md, FORMAT in pakke/src/shape.rs and these bytes."
     );
 
     Ok(())
@@ -36,19 +36,24 @@ fn format() -> ErTest {
     bytes(Some(String::from("ø")), &[1, 2, 0xc3, 0xb8])?;
     bytes(Command::Move(Point { x: 4, y: -3 }), &[1, 4, 5])?;
 
-    bytes(
-        [0u16, 1, 2, 3].repeat(4),
-        &[16, 4, 2, 0xe4, 0xe4, 0xe4, 0xe4],
-    )?;
-    bytes(vec![7u16; 16], &[16, 2, 65, 7, 0, 0])?;
-
-    bytes(BTreeMap::from([(3u8, 8u16)]), &[1, 3, 8])?;
+    bytes(BTreeMap::from([(3u8, 8u16)]), &[2, 3, 8])?;
     bytes(Duration::new(1, 128), &[1, 0x80, 1])?;
+
+    bytes(vec![-1i8, 0, 127], &[6, 0xff, 0, 127])?;
+    bytes(vec![true, false, true], &[6, 0b101])?;
+
+    bytes(vec![7u64; 16], &[33, 65, 7])?;
+    bytes((5u64..21).collect::<Vec<_>>(), &[33, 130, 5, 2])?;
+    bytes([1u64, 0, 3, 2].repeat(4), &[33, 2, 0xb1, 0xb1, 0xb1, 0xb1])?;
+
+    let points: Vec<_> = (0..32).map(|x| Point { x, y: -3 }).collect();
+    bytes(points, &[65, 130, 0, 2, 65, 5])?;
 
     Ok(())
 }
 
 #[cfg(feature = "std")]
+#[cfg_attr(target_family = "wasm", ignore = "it has no files")]
 #[test]
 fn move_bytes() {
     #[derive(Pak)]
@@ -61,6 +66,7 @@ fn move_bytes() {
 }
 
 #[cfg(feature = "std")]
+#[cfg_attr(target_family = "wasm", ignore = "it has no files")]
 #[test]
 #[should_panic(expected = "scores is a HashMap")]
 fn random_order() {

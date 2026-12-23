@@ -5,14 +5,24 @@ mod impls;
 mod parse;
 
 pub use generate::expand;
-use syn::{Path, Type, WherePredicate};
+use syn::{Expr, LitStr, Path, Type, WherePredicate};
 
 pub struct Options {
     pub krate: Option<Path>,
     pub bound: Option<Vec<WherePredicate>>,
+    pub secret: bool,
+    /// The `default` in `#[pak(default)]`.
+    pub default: Option<Path>,
+    pub was: Vec<LitStr>,
 }
 
-#[derive(Clone, Copy)]
+/// What an older file gets for a field it doesn't have.
+pub enum Missing {
+    Default,
+    Value(Expr),
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub enum Style {
     Named,
     Tuple,
@@ -24,7 +34,11 @@ pub struct Member {
     pub ty: Type,
     pub send_as: Option<Box<Type>>,
     pub skip: bool,
-    pub max_len: Option<syn::Expr>,
+    pub secret: bool,
+    pub max_len: Option<Expr>,
+    pub missing: Option<Missing>,
+    /// What it was called before.
+    pub was: Vec<LitStr>,
 }
 
 pub struct Shape {

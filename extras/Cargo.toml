@@ -10,7 +10,7 @@ resolver = "3"
 
 [dependencies]
 pakke = { path = "../pakke" }
-er = "0.13"
+er = "0.14"
 rustix = { version = "1.1", features = ["thread", "time"] }
 
 bincode = "2"

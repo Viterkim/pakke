@@ -55,6 +55,76 @@ enum Role {
     Admin,
 }
 
+#[derive(
+    PartialEq,
+    Pak,
+    serde::Serialize,
+    serde::Deserialize,
+    bincode::Encode,
+    bincode::Decode,
+    bitcode::Encode,
+    bitcode::Decode,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+    musli::Encode,
+    musli::Decode,
+    wincode::SchemaWrite,
+    wincode::SchemaRead,
+)]
+struct Row {
+    id: u16,
+    room: u16,
+    flags: u16,
+}
+
+#[derive(
+    PartialEq,
+    Pak,
+    serde::Serialize,
+    serde::Deserialize,
+    bincode::Encode,
+    bincode::Decode,
+    bitcode::Encode,
+    bitcode::Decode,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+    musli::Encode,
+    musli::Decode,
+    wincode::SchemaWrite,
+    wincode::SchemaRead,
+)]
+struct Who {
+    id: u16,
+    person: u64,
+    name: String,
+    profile: Option<u32>,
+    badges: Vec<u16>,
+}
+
+fn row(id: u16) -> Row {
+    Row {
+        id,
+        room: if id.is_multiple_of(40) { id % 7 + 1 } else { 0 },
+        flags: if id.is_multiple_of(97) {
+            1 << (id % 5)
+        } else {
+            0
+        },
+    }
+}
+
+fn who(id: u16) -> Who {
+    Who {
+        id,
+        person: 9_000_000_000 + u64::from(id) * 17,
+        name: format!("Person {id}"),
+        profile: None,
+        badges: Vec::new(),
+    }
+}
+
 fn user(id: u64) -> User {
     let role = match id % 10 {
         0 => Role::Admin,
@@ -227,6 +297,8 @@ fn main() -> ErMain {
     one_core().er(())?;
 
     compare!("1,000 users", (1..=1000).map(user));
+    compare!("4,096 rows", (1..=4096).map(row));
+    compare!("4,096 people", (1..=4096).map(who));
     compare!("4,096 booleans", (0..4096).map(|i| i % 3 == 0));
     compare!("4,096 signed bytes", (0..4096).map(|i| (i + 128) as i8));
     compare!("4,096 f64s", (0..4096).map(|i| f64::from(i) / 10.0));

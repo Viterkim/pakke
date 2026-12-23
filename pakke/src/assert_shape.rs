@@ -1,4 +1,8 @@
-use super::{Pak, encode, explain, shape};
+use super::{
+    Encode, explain,
+    old_shape::{outlook, shape::is_same},
+    shape,
+};
 use std::{
     collections::HashMap,
     fmt::Write,
@@ -9,35 +13,23 @@ use std::{
 
 /// Fails when [`shape`](crate::shape()) of `T` doesn't match `file` anymore. The first run writes the file and fails.
 #[track_caller]
-pub fn assert_shape<T: Pak>(file: impl AsRef<Path>) {
-    assert_file(file.as_ref(), &shape::<T>(), Snapshot::Shape);
+pub fn assert_shape<T: Encode>(file: impl AsRef<Path>) {
+    assert_file(file.as_ref(), &shape::<T>(), Snapshot::Shape(outlook::<T>));
 }
 
 /// Fails when [`explain`](crate::explain()) of `value` doesn't match `file` anymore. The first run writes the file and fails.
 #[track_caller]
-pub fn assert_bytes<T: Pak>(file: impl AsRef<Path>, value: &T) {
-    let bytes = match encode(value) {
-        Ok(bytes) => bytes,
+pub fn assert_bytes<T: Encode>(file: impl AsRef<Path>, value: &T) {
+    let current = match explain::render(value, true) {
+        Ok(current) => current,
         Err((_, report)) => panic!("{report}"),
     };
-
-    let (mut text, shortened) = explain::render::<T>(&bytes, true);
-    if shortened {
-        text.push_str("\nAll bytes\n");
-        for (index, chunk) in bytes.chunks(16).enumerate() {
-            let _ = write!(text, "{:08x}", index * 16);
-            for byte in chunk {
-                let _ = write!(text, " {byte:02x}");
-            }
-            text.push('\n');
-        }
-    }
-
-    assert_file(file.as_ref(), &text, Snapshot::Bytes);
+    assert_file(file.as_ref(), &current, Snapshot::Bytes);
 }
 
 enum Snapshot {
-    Shape,
+    /// Says what `decode_from` does with bytes from the saved one.
+    Shape(fn(&str) -> String),
     Bytes,
 }
 
@@ -67,7 +59,7 @@ fn assert_file(file: &Path, current: &str, kind: Snapshot) {
 fn mismatch(file: &Path, saved: &str, current: &str, kind: Snapshot) -> String {
     let name = file.display();
     let mut report = match kind {
-        Snapshot::Shape => format!("{name} doesn't match your types anymore\n"),
+        Snapshot::Shape(_) => format!("{name} doesn't match your types anymore\n"),
         Snapshot::Bytes => format!("{name} doesn't match your message anymore\n"),
     };
 
@@ -90,8 +82,12 @@ fn mismatch(file: &Path, saved: &str, current: &str, kind: Snapshot) -> String {
         j = b + 1;
     }
 
-    if let Snapshot::Shape = kind {
-        report.push_str("Check that old programs can still read these. ");
+    if let Snapshot::Shape(outlook) = kind {
+        report.push_str(&outlook(saved));
+        report.push_str(match is_same(saved, current) {
+            true => "Only the path of a handwritten type changed, so the bytes are the same. A program that compares `shape()` when it connects says no to an old one now. ",
+            false => "Check that old programs can still read these. ",
+        });
     }
     let _ = write!(
         report,
@@ -155,7 +151,12 @@ fn changed_field() {
     let new = old.replace("u16", "u32");
 
     assert_eq!(
-        mismatch(Path::new("messages.txt"), old, &new, Snapshot::Shape),
+        mismatch(
+            Path::new("messages.txt"),
+            old,
+            &new,
+            Snapshot::Shape(|_| String::new())
+        ),
         "messages.txt doesn't match your types anymore\n\
          - ToServer::Move.speed: u16\n\
          + ToServer::Move.speed: u32\n\

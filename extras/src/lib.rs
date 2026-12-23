@@ -5,14 +5,6 @@ const ROUNDS: usize = 25;
 
 pub fn measure<T, E>(
     cases: &[T],
-    run: impl FnMut(&T, u32) -> ErResult<Duration, E>,
-) -> ErResult<Vec<f64>, E> {
-    measure_for(cases, Duration::from_millis(2), run)
-}
-
-pub fn measure_for<T, E>(
-    cases: &[T],
-    minimum: Duration,
     mut run: impl FnMut(&T, u32) -> ErResult<Duration, E>,
 ) -> ErResult<Vec<f64>, E> {
     let mut calls = vec![1; cases.len()];
@@ -20,7 +12,7 @@ pub fn measure_for<T, E>(
     for (case, n) in cases.iter().zip(&mut calls) {
         run(case, 1)?;
 
-        while run(case, *n)? < minimum {
+        while run(case, *n)? < Duration::from_millis(2) {
             *n *= 2;
         }
     }

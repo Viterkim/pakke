@@ -24,6 +24,7 @@ macros = ["dep:pakke-macros"]
 arrayvec = []
 uuid = ["dep:uuid"]
 jiff = ["dep:jiff"]
+zeroize = ["dep:zeroize", "pakke-macros?/zeroize"]
 
 [dependencies]
 pakke-macros = { workspace = true, optional = true }
@@ -32,6 +33,7 @@ bytemuck.workspace = true
 arrayvec.workspace = true
 uuid = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -1,3 +1,4 @@
+use super::bounds::borrowed_from;
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::{
@@ -42,7 +43,7 @@ fn std_type<'a>(mut ty: &'a Type, module: &str, name: &str) -> Option<&'a PathSe
     }
 }
 
-fn item<'a>(ty: &'a Type, module: &str, name: &str) -> Option<&'a Type> {
+pub fn item<'a>(ty: &'a Type, module: &str, name: &str) -> Option<&'a Type> {
     let PathArguments::AngleBracketed(args) = &std_type(ty, module, name)?.arguments else {
         return None;
     };
@@ -65,34 +66,116 @@ pub fn conversion<'a>(ty: &'a Type, wire: &'a Type) -> Conversion<'a> {
     Conversion::Value
 }
 
+/// What gets converted, without the `Option` and `Vec` around it. A `Box` prints what's in it, so without that too.
+pub fn converted<'a>(ty: &'a Type, wire: &'a Type) -> &'a Type {
+    match conversion(ty, wire) {
+        Conversion::Value => {
+            let mut boxes = [("boxed", "Box"), ("sync", "Arc"), ("rc", "Rc")].iter();
+            let inside = boxes.find_map(|(module, name)| item(borrowed_from(ty), module, name));
+            inside.map_or(ty, |ty| converted(ty, wire))
+        }
+        Conversion::Option(ty, wire) | Conversion::Vec(ty, wire) => converted(ty, wire),
+    }
+}
+
+/// What a type is made of, for `pieces` in pakke. `None` when there's only one of it or nothing in it is somebody's own.
+pub fn pieces(ty: &Type, pakke: &TokenStream) -> Option<TokenStream> {
+    let mut is_own = false;
+    let pieces = spell(ty, pakke, &mut is_own)?;
+    is_own.then_some(pieces)
+}
+
+fn spell(ty: &Type, pakke: &TokenStream, is_own: &mut bool) -> Option<TokenStream> {
+    let mut piece = |ty: &Type| {
+        spell(ty, pakke, is_own).unwrap_or_else(|| {
+            *is_own |= !is_primitive(ty);
+            quote!(#pakke::pieces::Whole<#ty>)
+        })
+    };
+    match ty {
+        Type::Group(group) => spell(&group.elem, pakke, is_own),
+        Type::Paren(paren) => spell(&paren.elem, pakke, is_own),
+        Type::Array(array) => {
+            let (piece, len) = (piece(&array.elem), &array.len);
+            Some(quote!([#piece; #len]))
+        }
+        Type::Tuple(tuple) if !tuple.elems.is_empty() => {
+            let pieces = tuple.elems.iter().map(piece);
+            Some(quote!((#(#pieces,)*)))
+        }
+        _ => {
+            if let Some(ty) = item(ty, "vec", "Vec") {
+                let piece = piece(ty);
+                return Some(quote!(#pakke::pieces::Many<#piece>));
+            }
+            if let Some(ty) = item(ty, "option", "Option") {
+                let piece = piece(ty);
+                return Some(quote!(#pakke::pieces::Maybe<#piece>));
+            }
+            let Some(Type::Slice(slice)) = item(ty, "boxed", "Box") else {
+                return None;
+            };
+            let piece = piece(&slice.elem);
+            Some(quote!(#pakke::pieces::Slice<#piece>))
+        }
+    }
+}
+
+fn is_primitive(ty: &Type) -> bool {
+    const NAMES: [&str; 17] = [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "f32", "f64", "bool", "char", "String",
+    ];
+    match ty {
+        Type::Path(path) => path
+            .path
+            .get_ident()
+            .is_some_and(|name| NAMES.iter().any(|known| name == known)),
+        _ => false,
+    }
+}
+
+/// What the field takes on the other end.
+pub fn size(ty: &Type, pakke: &TokenStream) -> TokenStream {
+    let Type::Reference(_) = ty else {
+        return quote!(#pakke::opaque_size::<#ty>());
+    };
+
+    let owned = borrowed_from(ty);
+    quote!({
+        #[allow(unused_imports)]
+        use #pakke::convert::Unsized as _;
+        #pakke::convert::Owned::<#owned>::SIZE
+    })
+}
+
 pub fn encode(
     ty: &Type,
     wire: &Type,
     value: TokenStream,
     pakke: &TokenStream,
     binding: &Ident,
-    writer: Option<&Ident>,
+    sink: &Ident,
 ) -> TokenStream {
     let span = ty.span();
     match conversion(ty, wire) {
-        Conversion::Value => quote_spanned!(span=> {
-            #[allow(unused_imports)]
-            use #pakke::convert::{Borrowed as _, Owned as _};
-            #pakke::convert::SendAs::<#ty, #wire>::new(#value).send()
-        }),
+        Conversion::Value => {
+            let size = size(ty, pakke);
+            quote_spanned!(span=> {
+                #[allow(unused_imports)]
+                use #pakke::convert::{Borrowed as _, Cloned as _};
+                #pakke::Sink::charge(#sink, const { #pakke::convert::kept::<#wire>(#size) });
+                #pakke::Sink::foreign(#sink, || #pakke::convert::SendAs::<#ty, #wire>::new(#value).send())
+            })
+        }
         Conversion::Option(inner, target) => {
-            let item = encode(inner, target, quote!(#binding), pakke, binding, writer);
-            quote!((#value).as_ref().map(|#binding| #item))
+            let item = encode(inner, target, quote!(#binding), pakke, binding, sink);
+            quote!((#value).as_ref().map(|#binding| #item).transpose())
         }
         Conversion::Vec(inner, target) => {
-            let item = encode(inner, target, quote!(#binding), pakke, binding, writer);
-            if let Some(writer) = writer {
-                quote!(#pakke::convert::send_vec::<#inner, #target>(#writer, #value, |#writer, #binding| #item))
-            } else {
-                quote!(::core::iter::Iterator::collect::<#wire>(
-                    ::core::iter::Iterator::map((#value).iter(), |#binding| #item)
-                ))
-            }
+            let item = encode(inner, target, quote!(#binding), pakke, binding, sink);
+            let size = size(inner, pakke);
+            quote!(#pakke::convert::send_vec::<#inner, #target, _>(#sink, #value, const { #size }, |#sink, #binding| #item))
         }
     }
 }
@@ -103,22 +186,32 @@ pub fn decode(
     value: TokenStream,
     pakke: &TokenStream,
     binding: &Ident,
-    reader: &Ident,
+    source: &Ident,
 ) -> TokenStream {
     let span = ty.span();
     match conversion(ty, wire) {
         Conversion::Value => quote_spanned!(span=> {
             #[allow(unused_imports)]
-            use #pakke::convert::Owned as _;
-            #pakke::convert::SendAs::<#ty, #wire>::read(#value)
+            use #pakke::convert::Cloned as _;
+            #pakke::convert::charge::<#ty, #wire, _>(#source, #value).and_then(|#binding| {
+                #pakke::Source::foreign(#source, || #pakke::convert::SendAs::<#ty, #wire>::read(#binding))
+            })
         }),
         Conversion::Option(inner, target) => {
-            let item = decode(inner, target, quote!(#binding), pakke, binding, reader);
+            let item = decode(inner, target, quote!(#binding), pakke, binding, source);
             quote!((#value).map(|#binding| #item).transpose())
         }
         Conversion::Vec(inner, target) => {
-            let item = decode(inner, target, quote!(#binding), pakke, binding, reader);
-            quote!(#pakke::convert::read_vec::<#inner, #target>(#reader, #value, |#reader, #binding| #item))
+            let item = decode(inner, target, quote!(#binding), pakke, binding, source);
+            quote!(#pakke::convert::read_vec::<#inner, #target, _>(
+                #source, #value,
+                |#binding, #source| {
+                    #[allow(unused_imports)]
+                    use #pakke::Fallback as _;
+                    ::core::mem::drop(#pakke::Guard::new(#binding, |_, _| {}, #source).protect());
+                },
+                |#source, #binding| #item,
+            ))
         }
     }
 }
