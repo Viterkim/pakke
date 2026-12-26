@@ -1,4 +1,6 @@
-use crate::{Encode, Failed, Pak, PakError, Parts, Shape, Sink, Slots, Source, Walk, table::Group};
+use crate::{
+    Encode, Failed, Most, Pak, PakError, Parts, Shape, Sink, Slots, Source, Walk, table::Group,
+};
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc;
 use alloc::{boxed::Box, rc::Rc};
@@ -6,7 +8,13 @@ use alloc::{boxed::Box, rc::Rc};
 macro_rules! boxes {
     ($ptr:ident, |$value:ident| $inner:expr) => {
         impl<T: Encode> Encode for $ptr<T> {
+            type Bytes = T::Bytes;
+
+            const SHOWS: bool = T::SHOWS;
             const INLINE: usize = shared_size::<T>(8);
+            const MAX_BYTES: usize = T::MAX_BYTES;
+            const MAX_ITEMS: usize = T::MAX_ITEMS;
+            const MOST: Most = T::MOST.with_memory(crate::slot::<T>()).inside();
             const SLOTS: Slots = Slots::GROUP;
 
             #[cfg(feature = "zeroize")]
@@ -57,9 +65,8 @@ boxes!(Rc, |value| Rc::get_mut(value));
 #[cfg(target_has_atomic = "ptr")]
 boxes!(Arc, |value| Arc::get_mut(value));
 
-/// Each decoded `Arc` or `Rc` gets its own counts, padding before the data and up to seven more bytes
-/// at the end for pointer alignment. A `Box` or a `Vec` has none of that, but it has the same shape,
-/// and with less memory it could end in fewer zeros than the same value in an `Arc`.
+/// The counts and padding of an `Arc`. A `Box` or a `Vec` needs less, but it has the same shape, so it
+/// has to count the same or the message ends in fewer zeros.
 pub const fn shared_size<T: Encode>(pointer: usize) -> usize {
     pointer + crate::align_size(2 * 8, T::ALIGN) + 8
 }

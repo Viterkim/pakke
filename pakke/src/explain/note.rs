@@ -1,31 +1,10 @@
 use crate::{
     Encode, Entry, Number, PakError, Sink, Slots, Writer, deeper, encode::encode_through, levels,
 };
-use std::{cell::RefCell, collections::VecDeque, iter, ops::Range};
+use std::{cell::RefCell, iter, ops::Range};
 
-/// Something that borrows can't be read back, so nobody could say where a handwritten value in it ends or if
-/// it had a secret. The one who writes it knows both.
-#[derive(Default)]
-pub struct Notes {
-    /// Where every handwritten value is that's not in a table, and the secrets in it. A `#[pak(secret)]` is in here
-    /// too, but that one has a length anyway.
-    pub values: VecDeque<(Range<usize>, Vec<Range<usize>>)>,
-    /// The secrets in the tables.
-    pub tables: Vec<Range<usize>>,
-}
-impl Notes {
-    /// The handwritten value that starts here.
-    pub fn take(&mut self, start: usize) -> Option<(Range<usize>, Vec<Range<usize>>)> {
-        while let Some(note) = self.values.pop_front() {
-            if note.0.start == start {
-                return Some(note);
-            }
-        }
-        None
-    }
-}
+pub type Notes = Vec<Range<usize>>;
 
-/// The same bytes as [`encode`](crate::encode()).
 #[track_caller]
 pub fn encode<T: Encode>(value: &T) -> Result<(Vec<u8>, Notes), (PakError, String)> {
     let notes = RefCell::default();
@@ -37,10 +16,8 @@ pub fn encode<T: Encode>(value: &T) -> Result<(Vec<u8>, Notes), (PakError, Strin
         let mut noting = Noting {
             writer,
             notes: Notes::default(),
-            open: None,
         };
         value.put_in(&mut noting)?;
-        noting.close();
 
         notes.replace(noting.notes);
         Ok(())
@@ -48,7 +25,6 @@ pub fn encode<T: Encode>(value: &T) -> Result<(Vec<u8>, Notes), (PakError, Strin
     Ok((bytes, notes.into_inner()))
 }
 
-/// How far it was at some point.
 #[derive(Clone, Copy)]
 struct Start {
     at: usize,
@@ -61,8 +37,6 @@ struct Start {
 struct Noting<'a> {
     writer: &'a mut Writer,
     notes: Notes,
-    /// Somebody's code has the writer since here. It's done when we get called again.
-    open: Option<Start>,
 }
 impl Noting<'_> {
     fn start(&self) -> Start {
@@ -84,7 +58,6 @@ impl Noting<'_> {
         }
     }
 
-    /// The secrets that went in since then. One that nobody knows the place of can be anywhere in there.
     fn since(&self, start: Start) -> Vec<Range<usize>> {
         let now = self.start();
         if now.secrets - start.secrets != now.known - start.known {
@@ -98,14 +71,6 @@ impl Noting<'_> {
         Vec::new()
     }
 
-    fn close(&mut self) {
-        if let Some(start) = self.open.take() {
-            let range = start.at..self.writer.position();
-            self.notes.values.push_back((range, self.since(start)));
-        }
-    }
-
-    /// A list that goes out in one piece. A handwritten type in a table has its length there.
     fn whole(
         &mut self,
         put: impl FnOnce(&mut Writer) -> Result<(), PakError>,
@@ -114,7 +79,7 @@ impl Noting<'_> {
         put(self.writer)?;
 
         let secrets = self.since(start);
-        self.notes.tables.extend(secrets);
+        self.notes.extend(secrets);
         Ok(())
     }
 
@@ -133,10 +98,11 @@ impl Noting<'_> {
 impl Sink for Noting<'_> {
     type Outer = ();
 
-    fn stream(&mut self) -> Result<&mut Writer, PakError> {
-        self.close();
-        self.open = Some(self.start());
-        Ok(self.writer)
+    fn sized(
+        &mut self,
+        put: impl FnOnce(&mut Writer) -> Result<(), PakError>,
+    ) -> Result<(), PakError> {
+        self.whole(|writer| writer.sized(put))
     }
 
     fn is_secret(&self) -> bool {
@@ -148,22 +114,18 @@ impl Sink for Noting<'_> {
     }
 
     fn foreign<R>(&mut self, run: impl FnOnce() -> R) -> R {
-        self.close();
         self.writer.foreign(run)
     }
 
     fn number<N: Number>(&mut self, value: N) {
-        self.close();
         self.writer.number(value);
     }
 
     fn wide(&mut self, value: u128) {
-        self.close();
         self.writer.wide(value);
     }
 
     fn tag<const VARIANTS: usize, const GROUPS: usize>(&mut self, tag: usize) {
-        self.close();
         self.writer.tag::<VARIANTS, GROUPS>(tag);
     }
 
@@ -174,17 +136,16 @@ impl Sink for Noting<'_> {
     fn leave(&mut self, (): ()) {}
 
     fn text(&mut self, text: &str) -> Result<(), PakError> {
-        self.close();
         self.writer.text(text)
     }
 
     fn list<T: Encode>(&mut self, values: &[T], item: usize) -> Result<(), PakError> {
-        self.close();
         let is_whole = T::BULK || T::FLAT || T::SLOTS.only_numbers();
         if is_whole || values.is_empty() || self.writer.packs::<T>(values.len()) {
             return self.whole(|writer| writer.list(values, item));
         }
 
+        self.writer.items += values.len() as u64;
         self.charge(item.saturating_mul(values.len()));
         self.deeper::<T>(|noting| {
             noting.writer.count(values.len(), false)?;
@@ -198,11 +159,11 @@ impl Sink for Noting<'_> {
         entries: impl Iterator<Item = E>,
         item: usize,
     ) -> Result<(), PakError> {
-        self.close();
         if count == 0 || self.writer.packs::<E::Row>(count) {
             return self.whole(|writer| writer.entries(count, entries, item));
         }
 
+        self.writer.items += count as u64;
         self.charge(item.saturating_mul(count));
         let mut entries = entries;
         self.deeper::<E::Row>(|noting| {
@@ -221,12 +182,10 @@ impl Sink for Noting<'_> {
     }
 
     fn numbers<T: Number, const N: usize>(&mut self, values: &[T; N]) -> Result<(), PakError> {
-        self.close();
         self.writer.numbers(values)
     }
 
     fn bytes<const N: usize>(&mut self, bytes: &[u8; N]) -> Result<(), PakError> {
-        self.close();
         self.writer.bytes(bytes)
     }
 }

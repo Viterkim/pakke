@@ -9,25 +9,28 @@ use er::*;
 
 const TOO_LONG: &str = "a list or text in here is too long for a table";
 
-/// Why encoding or decoding failed. [`encode`](crate::encode()) and [`decode`](crate::decode()) give you a printed report next to it.
-///
-/// ```rust,ignore
-/// match pakke::decode::<Vec<Player>>(&bytes) {
-///     Ok(players) => players,
-///     Err((err, report)) => match err.reason {
-///         PakReason::MaxLen { max, .. } => return too_long(max),
-///         _ => return hang_up(report),
-///     },
-/// }
-/// ```
+/// [`encode`](crate::encode()) and [`decode`](crate::decode()) give you this next to a report. Match on `error.reason`,
+/// and log the report to see the field and the line in your code.
 pub struct PakError(pub Box<PakFailure>);
 impl PakError {
-    /// Takes anything you can turn into a `Box<dyn Error>`, like a message or your own error.
+    /// Reject a value with your own error or a message like `PakError::new("over 100%")`.
     ///
-    /// An `(error, report)` pair goes through `?` or `.into()`, so the report ends up in the one from [`encode`](crate::encode()) or [`decode`](crate::decode()).
+    /// For an `(error, report)` pair use `?` or `.into()`, that keeps the report.
     #[cold]
     pub fn new(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self::refused(error.into(), None)
+    }
+
+    #[cold]
+    pub(super) fn type_changed(why: String) -> Self {
+        PakReason::TypeChanged { error: why.into() }.into()
+    }
+
+    pub(super) fn said_no(&self) -> bool {
+        matches!(
+            self.reason,
+            PakReason::TypeChanged { .. } | PakReason::ValueRefused { .. }
+        )
     }
 
     #[cold]
@@ -36,7 +39,7 @@ impl PakError {
             Ok(error) => *error,
             Err(error) => match error.downcast::<PakReason>() {
                 Ok(reason) => (*reason).into(),
-                Err(error) => PakReason::Refused { error }.into(),
+                Err(error) => PakReason::ValueRefused { error }.into(),
             },
         };
 
@@ -70,7 +73,7 @@ impl PakError {
         Self::invalid("unknown variant", Some(tag as u64)).in_field(type_name::<T>(), "tag")
     }
 
-    /// The message goes again without tables when one of its rows has something this long in it.
+    /// `encode_with` looks for this one and writes the message again without tables.
     #[cold]
     pub(super) fn too_long() -> Self {
         Self::invalid(TOO_LONG, None)
@@ -83,7 +86,6 @@ impl PakError {
     #[cold]
     #[track_caller]
     pub(super) fn reported(mut self, operation: &'static str, ty: &'static str) -> (Self, String) {
-        // Their report starts with their error, with the reason next to it you'd read it twice.
         let cause = match self.0.report.take() {
             Some(Report(report)) => report,
             None => self.0.reason.er_report(),
@@ -121,7 +123,6 @@ impl Debug for PakError {
 }
 impl Error for PakError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        // Their error is the first line of the report, and what was under it is only in there.
         match &self.report {
             Some(report) => Some(report),
             None => self.reason.source(),
@@ -160,6 +161,7 @@ impl From<PakReason> for PakError {
         Self(Box::new(PakFailure {
             reason,
             path: Vec::new(),
+            called: None,
             report: None,
         }))
     }
@@ -170,14 +172,20 @@ pub struct PakFailure {
     pub reason: PakReason,
     /// The fields on the way to the one that failed, starting at the message.
     pub path: Vec<PakField>,
+    pub(super) called: Option<String>,
     pub(super) report: Option<Report>,
 }
 impl PakFailure {
     /// The path as text, like `Room.players.name`.
     pub fn field(&self) -> Option<String> {
-        let first = self.path.first()?;
-        let ty = first.ty.split('<').next().unwrap_or(first.ty);
-        let mut text = String::from(ty.rsplit(':').next().unwrap_or(ty));
+        let mut text = match &self.called {
+            Some(called) => called.clone(),
+            None => {
+                let first = self.path.first()?;
+                let ty = first.ty.split('<').next().unwrap_or(first.ty);
+                String::from(ty.rsplit(':').next().unwrap_or(ty))
+            }
+        };
 
         for field in &self.path {
             text.push('.');
@@ -187,7 +195,6 @@ impl PakFailure {
     }
 }
 
-/// What somebody's error looked like before it got in here.
 pub struct Report(pub String);
 impl Display for Report {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
@@ -208,11 +215,13 @@ pub struct PakField {
     pub name: &'static str,
 }
 
-/// What you can do something about, all the ways bytes can be garbage are one [`Invalid`](Self::Invalid).
+/// Why pakke refused a message. Bad bytes are mostly [`Invalid`](Self::Invalid),
+/// ones that stop early are [`Truncated`](Self::Truncated).
 #[derive(Er)]
 #[er(no_new)]
 pub enum PakReason {
-    /// Longer than the `max_len` on the field, or than the `ArrayVec` or `ArrayString` holds.
+    /// Over a `max_len`, the `max_items` of the message or the capacity of an `ArrayVec` or `ArrayString`, on the way
+    /// out or back in. `max_len` counts bytes for text, elements for lists and encoded bytes for a whole message.
     MaxLen {
         count: usize,
         max: usize,
@@ -228,12 +237,55 @@ pub enum PakReason {
         #[er(source)]
         error: alloc::collections::TryReserveError,
     },
-    /// The bytes stop before the value does. A garbage length looks the same, so it doesn't mean the rest is still coming.
+    /// The bytes stop before the value does. A garbage length looks the same, so the rest may not be coming.
     Truncated,
     /// These bytes aren't this type, so they're garbage or from another version of it.
     Invalid { msg: &'static str, got: Option<u64> },
-    /// A type said no to the value, like a `FromStr`, a `TryFrom` or a handwritten `Pak`. Or the value is from an older version and too much changed for [`decode_from`](crate::decode_from()).
-    Refused {
+    /// A handwritten `impl Encode` wrote a secret and says that its bytes are a `Vec<u8>`. It needs
+    /// `type Bytes = PakSecretBytes`, also when it only encodes one to see how long it is.
+    UnsaidSecret { msg: &'static str },
+    /// There's no file with this name, like on a first start.
+    NoFile { path: String },
+    /// The disk said no, `msg` is what we did.
+    File {
+        path: String,
+        msg: &'static str,
+        #[er(source)]
+        error: Box<dyn Error + Send + Sync>,
+    },
+    /// The new file is there and whole, but flushing its folder failed. A power cut can still bring the old one back, or
+    /// leave you without a file when this was the first.
+    NotFlushed {
+        path: String,
+        #[er(source)]
+        error: Box<dyn Error + Send + Sync>,
+    },
+    /// The file is empty. A crash while somebody writes one can do that.
+    Empty,
+    /// [`save`](crate::save()) didn't write this. `start` is the first 8 bytes, each as a letter,
+    /// or empty when there's a secret in your type.
+    NotSaved { start: String },
+    /// The end of the file is gone. `all` is how long it was, or `None` when there's too little left to tell.
+    CutOff { bytes: usize, all: Option<usize> },
+    /// The file isn't what [`save`](crate::save()) wrote, like after a flipped bit, a bad copy or with something
+    /// behind the end.
+    Broken,
+    /// The file has another type in it. When yours only got a new name, put `#[pak(was = "OldName")]` on it.
+    ///
+    /// When both have the same name it says what's in them, like `Save { name, volume }`. Then it's a file from
+    /// something else, or all your fields have new names and need a `was`.
+    OtherType { saved: String, wanted: String },
+    /// The type has changed since [`save_cache`](crate::save_cache()) wrote this, so make it again.
+    OldCache { wanted: String },
+    /// Written by a pakke with another format.
+    OtherFormat { format: usize },
+    /// The file is from another version of your type and doesn't fit this one. The text says which field it is.
+    TypeChanged {
+        #[er(source)]
+        error: Box<dyn Error + Send + Sync>,
+    },
+    /// A `check`, a `TryFrom`, a `FromStr` or a handwritten [`Pak`](crate::Pak) in your type said no to the value.
+    ValueRefused {
         #[er(source)]
         error: Box<dyn Error + Send + Sync>,
     },

@@ -1,6 +1,5 @@
 use core::array;
 
-/// The unsigned number a column holds, a signed one goes in as its bits.
 pub trait Lane: bytemuck::Pod + Ord {
     const BITS: u32 = size_of::<Self>() as u32 * 8;
     const ZERO: Self;
@@ -15,10 +14,9 @@ pub trait Lane: bytemuck::Pod + Ord {
     fn and(self, other: Self) -> Self;
     fn from_bytes(bytes: [u8; 8]) -> [Self; 8];
 
-    /// Reads `width` bits each and adds `base`, for the widths no smaller lane can hold.
     fn unpack(bytes: &[u8], width: u32, base: Self, values: &mut [[Self; 8]]);
 
-    /// Writes `width` bits each, up to 8 zero bytes can end up after the last group.
+    /// Writes up to 8 bytes past the last group, and skips a group when there's no room for those.
     fn pack(values: &[[Self; 8]], width: u32, bytes: &mut [u8]);
 }
 
@@ -93,7 +91,6 @@ lane!(
     u64: 36 40 44 48 52 56,
 );
 
-/// The widths there's a loop for, anything in between goes up to the next one.
 pub fn round(width: u32) -> u32 {
     match width {
         0..15 | 17..29 => width,
@@ -123,8 +120,7 @@ fn store(bytes: &mut [u8], at: usize, word: u64) {
     }
 }
 
-// Eight values always end on a whole byte. Reading them takes 8 bytes more than they have,
-// which the last ones in a message get from a copy.
+// Every group loads 8 bytes more than it has, so the last ones get read from a padded copy.
 #[cfg_attr(fast, inline(always))]
 fn unpack<const W: usize, L: Lane>(bytes: &[u8], base: L, values: &mut [[L; 8]]) {
     let mut bytes = bytes;
@@ -181,7 +177,6 @@ fn groups<const W: usize, L: Lane>(bytes: &[u8], base: L, values: &mut [[L; 8]])
     }
 }
 
-// Pulls the top half of the bits up to the top half of the word, then the same in each half.
 #[cfg_attr(fast, inline(always))]
 fn spread<const W: usize>(window: &[u8]) -> u64 {
     let word = load(window, 0);
@@ -195,7 +190,7 @@ fn spread<const W: usize>(window: &[u8]) -> u64 {
     word & mask | (word >> W & mask) << 8
 }
 
-/// Adds the base to eight bytes at once, without one spilling into the next.
+/// Eight adds in one word. The top bits go in on their own so nothing carries into the next byte.
 #[cfg_attr(fast, inline(always))]
 fn plus<L: Lane>(word: u64, base: L) -> [u8; 8] {
     let base = base.wide().wrapping_mul(0x0101_0101_0101_0101);
@@ -253,7 +248,6 @@ fn squeeze<const W: usize, L: Lane>(group: &[L; 8]) -> u64 {
     let bytes = group.map(|value| value.wide() as u8);
     let word = u64::from_le_bytes(bytes);
 
-    // Same as above, the copies line up so the top byte gets one bit from each.
     if W == 1 {
         return word.wrapping_mul(0x0102_0408_1020_4080) >> 56;
     }

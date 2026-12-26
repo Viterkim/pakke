@@ -1,8 +1,9 @@
-use super::bounds::borrowed_from;
+use super::{GUARDS, bounds::borrowed_from, whole::prints};
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::{
-    GenericArgument, Ident, PathArguments, PathSegment, Type, ext::IdentExt, spanned::Spanned,
+    Expr, GenericArgument, Ident, Path, PathArguments, PathSegment, Type, ext::IdentExt,
+    spanned::Spanned,
 };
 
 pub enum Conversion<'a> {
@@ -66,7 +67,7 @@ pub fn conversion<'a>(ty: &'a Type, wire: &'a Type) -> Conversion<'a> {
     Conversion::Value
 }
 
-/// What gets converted, without the `Option` and `Vec` around it. A `Box` prints what's in it, so without that too.
+/// Look through `Box`, `Arc` and `Rc` too. They can print the secret inside.
 pub fn converted<'a>(ty: &'a Type, wire: &'a Type) -> &'a Type {
     match conversion(ty, wire) {
         Conversion::Value => {
@@ -78,7 +79,7 @@ pub fn converted<'a>(ty: &'a Type, wire: &'a Type) -> &'a Type {
     }
 }
 
-/// What a type is made of, for `pieces` in pakke. `None` when there's only one of it or nothing in it is somebody's own.
+/// For a field like `[Key; 2]`, so the first key gets wiped if reading the second fails.
 pub fn pieces(ty: &Type, pakke: &TokenStream) -> Option<TokenStream> {
     let mut is_own = false;
     let pieces = spell(ty, pakke, &mut is_own)?;
@@ -121,7 +122,7 @@ fn spell(ty: &Type, pakke: &TokenStream, is_own: &mut bool) -> Option<TokenStrea
     }
 }
 
-fn is_primitive(ty: &Type) -> bool {
+pub fn is_primitive(ty: &Type) -> bool {
     const NAMES: [&str; 17] = [
         "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
         "f32", "f64", "bool", "char", "String",
@@ -135,7 +136,138 @@ fn is_primitive(ty: &Type) -> bool {
     }
 }
 
-/// What the field takes on the other end.
+/// The number of `&` decides which impl rustc tries first, see `FieldPieces`. Drop one and a secret can stay in memory.
+pub fn field(ty: &Type, pakke: &TokenStream) -> TokenStream {
+    let pieces = GUARDS.then(|| pieces(ty, pakke)).flatten();
+    match pieces {
+        Some(pieces) => quote_spanned!(ty.span()=> (&&&#pakke::Field::<#ty, #pieces>::NEW)),
+        None => quote_spanned!(ty.span()=> (&&#pakke::Field::<#ty>::NEW)),
+    }
+}
+
+pub fn read(ty: &Type, max: Option<&Expr>, pakke: &TokenStream, source: &Ident) -> TokenStream {
+    let field = field(ty, pakke);
+    match max {
+        Some(max) => {
+            quote_spanned!(ty.span()=> #field.pakke_read_max(#source, const { #max }))
+        }
+        None if GUARDS => quote_spanned!(ty.span()=> #field.pakke_read(#source)),
+        // The `<` makes the error for a reference start at the field, without it rustc marks the whole derive.
+        None => quote_spanned!(ty.span()=> <#pakke::Field<#ty>>::pakke_get(#source)),
+    }
+}
+
+pub fn put(
+    ty: &Type,
+    max: Option<&Expr>,
+    value: &TokenStream,
+    pakke: &TokenStream,
+    sink: &Ident,
+) -> TokenStream {
+    match max {
+        Some(max) => {
+            quote_spanned!(ty.span()=> #pakke::put_max::<#ty, _>(#value, #sink, const { #max }))
+        }
+        None => quote!(<#ty as #pakke::Encode>::put_in(#value, #sink)),
+    }
+}
+
+pub fn limit(max: Option<&Expr>) -> TokenStream {
+    match max {
+        Some(max) => quote!(::core::option::Option::Some(const { #max })),
+        None => quote!(::core::option::Option::None),
+    }
+}
+
+pub fn keep(
+    wire: &Type,
+    converted: TokenStream,
+    pakke: &TokenStream,
+    binding: &Ident,
+    sink: &Ident,
+) -> (TokenStream, TokenStream) {
+    let guard = GUARDS.then(|| {
+        quote! {
+            #[allow(unused_imports)]
+            use #pakke::Fallback as _;
+            let #binding = #pakke::Guard::new(&mut #binding, #pakke::Encode::wipe, #pakke::Sink::is_secret(#sink)).protect();
+        }
+    });
+    let setup = quote! {
+        #[allow(unused_mut)]
+        let mut #binding: #wire = #converted;
+        #guard
+    };
+    match GUARDS {
+        true => (setup, quote!(&*#binding)),
+        false => (setup, quote!(&#binding)),
+    }
+}
+
+pub fn check_open(ty: &Type, at: &str, pakke: &TokenStream) -> TokenStream {
+    let msg = format!(
+        "{at} is a secret here and its `as` would send it in the open. Leave the `as` out, a secret has its own `Pak`. On a type of your own it can also be `as = Zeroizing<String>`"
+    );
+    quote_spanned!(ty.span()=> {
+        #[allow(unused_imports)]
+        use #pakke::{Open as _, check_open as __pakke_check};
+        __pakke_check(#pakke::Hides::<#ty>::HIDES, #msg)
+    })
+}
+
+pub fn check(
+    check: &Path,
+    ty: &Type,
+    value: TokenStream,
+    row: &Ident,
+    pakke: &TokenStream,
+) -> TokenStream {
+    let checked = match check.get_ident() {
+        Some(method) => quote_spanned!(check.span()=> #row.#method()),
+        None => quote_spanned!(check.span()=> #check(#row)),
+    };
+    let checked = quote_spanned!(check.span()=> |#row: &#ty| #checked);
+    quote_spanned!(check.span()=> #pakke::convert::check(#value, #checked))
+}
+
+/// Somebody's error can have the secret in it.
+pub fn hide(result: TokenStream, ty: &Type, pakke: &TokenStream) -> TokenStream {
+    match GUARDS && !prints(ty) {
+        true => quote!(#result.map_err(#pakke::redact::<#ty>)),
+        false => result,
+    }
+}
+
+pub fn most(ty: &Type, max: Option<&Expr>, pakke: &TokenStream) -> TokenStream {
+    match max {
+        Some(max) => {
+            quote!(#pakke::Most::within::<#ty>(#max))
+        }
+        None => quote!(#pakke::Most::of::<#ty>()),
+    }
+}
+
+pub fn most_as(ty: &Type, wire: &Type, max: Option<&Expr>, pakke: &TokenStream) -> TokenStream {
+    match conversion(ty, wire) {
+        Conversion::Value => {
+            let (most, size) = (most(wire, max, pakke), size(ty, pakke));
+            quote!(#most.with_memory(#pakke::convert::kept::<#wire>(#size)))
+        }
+        Conversion::Option(inner, target) => {
+            let most = most_as(inner, target, max, pakke);
+            quote!(#most.optional())
+        }
+        Conversion::Vec(inner, target) => {
+            let (item, size) = (most_as(inner, target, None, pakke), size(inner, pakke));
+            let max = match max {
+                Some(max) => quote!(#max),
+                None => quote!(::core::primitive::usize::MAX),
+            };
+            quote!(#pakke::Most::sent_list::<#target>(#item, #max, #size))
+        }
+    }
+}
+
 pub fn size(ty: &Type, pakke: &TokenStream) -> TokenStream {
     let Type::Reference(_) = ty else {
         return quote!(#pakke::opaque_size::<#ty>());

@@ -1,10 +1,10 @@
 use super::boxes::shared_size;
 use crate::{
-    Encode, Failed, Fill, GetMax, Guard, MaxLen, Pak, PakError, PakReason, Parts, Reader, Shape,
-    Sink, Slots, Source, TABLE_STACK, Walk, Writer,
+    Encode, Failed, Fill, GetMax, Guard, Held, MaxLen, Most, Pak, PakError, PakReason, Parts,
+    Reader, Shape, Sink, Slots, Source, TABLE_STACK, Walk, Writer,
     sealed::Sealed,
     slot, stack_size,
-    table::{CHUNK, Group, array_columns, read, write},
+    table::{CHUNK, Group, array_columns, length, read, write},
     types::Budget,
     within,
 };
@@ -23,7 +23,6 @@ impl<T> Fill<T> for Vec<T> {
 
     #[inline]
     fn reserve(&mut self, count: usize) -> Result<(), PakError> {
-        // A String this size doesn't ask first either.
         if self.capacity() == 0 && count.saturating_mul(size_of::<T>()) <= 1024 {
             *self = Self::with_capacity(count);
             return Ok(());
@@ -37,8 +36,8 @@ impl<T> Fill<T> for Vec<T> {
 
     #[cfg_attr(fast, inline(always))]
     fn add(&mut self, value: T) -> Result<(), PakError> {
-        // `reserve` made room for all of them, so this never happens. LLVM doesn't know that, and as
-        // long as push might grow or something might drop, every row gets built on the stack first.
+        // Never happens after `reserve`, but without the check and the forget LLVM builds every row on the
+        // stack first.
         if self.len() == self.capacity() {
             mem::forget(value);
             return Err(wrong_length());
@@ -88,7 +87,6 @@ pub fn array<T: Pak, const N: usize>(
     secret: bool,
     mut next: impl FnMut() -> Result<T, Failed>,
 ) -> Result<[T; N], Failed> {
-    // On the stack twice is fine for a small one.
     if const { N <= 256 && size_of::<[T; N]>() <= 1024 } {
         let mut values = ArrayVec::<T, N>::new();
         let mut guard = Guard::new(
@@ -133,8 +131,12 @@ macro_rules! list {
         $(encode { $($encode:item)* } decode { $($decode:item)* })?
     ) => {
         impl<T: Encode $(+ $bound)? $(, const $n: usize)?> Encode for $ty {
+            type Bytes = T::Bytes;
+
+            const SHOWS: bool = T::SHOWS;
             const INLINE: usize = $inline;
             const SLOTS: Slots = Slots::LIST;
+            const MOST: Most = most::<T>(Self::HELD);
 
             #[cfg(feature = "zeroize")]
             fn wipe(&mut self, $secret: bool) {
@@ -151,10 +153,10 @@ macro_rules! list {
                 walk.list(Group::list::<T>(slot::<T>()));
             }
 
-            // Most of what's in a list packs, so a long one only gets some to start with.
             #[inline]
             fn initial_capacity(&self) -> usize {
-                let bytes = self.len().saturating_mul(T::INLINE.min(8));
+                let item = T::INLINE.min(8) + usize::from(T::HANDWRITTEN);
+                let bytes = self.len().saturating_mul(item);
                 bytes.min(4096) + 4
             }
 
@@ -184,9 +186,18 @@ macro_rules! list {
         }
         impl<T $(: $bound)? $(, const $n: usize)?> Sealed for $ty {}
         impl<T: Encode $(+ $bound)? $(, const $n: usize)?> MaxLen for $ty {
+            const HELD: Held = Held {
+                $(room: $n,)?
+                ..Held::list(T::MOST, slot::<T>())
+            };
+
             #[inline]
             fn max_len_count(&self) -> usize {
                 self.len()
+            }
+
+            fn count_in(reader: &mut Reader<'_>) -> Result<usize, PakError> {
+                length(reader.unsigned()? / 2)
             }
         }
         impl<T: Pak $(+ $bound)? $(, const $n: usize)?> GetMax for $ty {
@@ -212,7 +223,6 @@ macro_rules! shared_list {
             max | {
                 let mut values = read_list(source, max)?;
                 let guard = Guard::new(&mut values, Encode::wipe, source.is_secret());
-                // The list is there twice for a moment.
                 source.charge(guard.len().saturating_mul(const { slot::<T>() }))?;
                 guard.disarm();
 
@@ -229,6 +239,14 @@ macro_rules! shared_list {
             },
         );
     };
+}
+
+const fn most<T: Encode>(held: Held) -> Most {
+    match held.room {
+        usize::MAX if T::BYTE => Most::text(usize::MAX),
+        usize::MAX => T::MOST.endless(slot::<T>(), T::MIN_ROWS),
+        room => Most::limited(held, room),
+    }
 }
 
 #[cfg_attr(fast, inline(always))]
@@ -328,6 +346,9 @@ list!(
 );
 
 impl<T: Encode, const N: usize> Encode for [T; N] {
+    type Bytes = T::Bytes;
+
+    const SHOWS: bool = T::SHOWS;
     // Going through a lot of nothing still takes time, so an item is at least a byte.
     const INLINE: usize = match T::INLINE {
         0 => N,
@@ -335,6 +356,7 @@ impl<T: Encode, const N: usize> Encode for [T; N] {
     };
     const STACK: usize = stack_size(Self::INLINE.saturating_add(TABLE_STACK), &[&[T::STACK]]);
     const SLOTS: Slots = Slots::array::<T>(N);
+    const MOST: Most = T::MOST.array(N);
     const ITEMS: Slots = if Self::FLAT {
         Slots::GROUP
     } else {

@@ -1,15 +1,14 @@
-//! For two halves of one program, like a page and its worker. `max_len` is for bytes from strangers,
-//! so in here it doesn't count. Everything else still does.
+//! For two halves of one program, like a page and its worker. They skip `max_len` and `max_items`, so never use this
+//! for bytes from somebody else.
 
 use super::{
     Message, Pak, PakError,
-    encode::{self as root, encode_new},
+    encode::{self as root, encode_trusted},
     types::Budget,
 };
 use alloc::{string::String, vec::Vec};
 use core::cell::Cell;
 
-/// A message for the other half.
 pub struct Sent {
     pub bytes: Vec<u8>,
     /// There's a secret in it, so whoever keeps a copy has to wipe it.
@@ -18,15 +17,15 @@ pub struct Sent {
 
 #[track_caller]
 pub fn encode<T: Message + ?Sized>(value: &T) -> Result<Sent, (PakError, String)> {
-    let (bytes, secret) = root::trusting(|| encode_new(value, true))?;
+    let (bytes, secret) = root::trusting(|| encode_trusted(value))?;
     Ok(Sent { bytes, secret })
 }
 
 #[track_caller]
 pub fn decode<T: Pak>(bytes: &[u8]) -> Result<T, (PakError, String)> {
     Budget::with(|budget| {
-        // In a handwritten type the message around it can be from a stranger.
-        let trusted = match budget.is_idle() {
+        // In a handwritten type the message around this one can be from a stranger, so don't trust that one too.
+        let trusted = match budget.is_outermost() {
             true => &budget.trusted,
             false => &budget.trust_next,
         };
@@ -34,7 +33,6 @@ pub fn decode<T: Pak>(bytes: &[u8]) -> Result<T, (PakError, String)> {
     })
 }
 
-/// Also puts it back when somebody's code panics in there.
 pub fn trusting<R>(trusted: &Cell<bool>, run: impl FnOnce() -> R) -> R {
     struct Back<'a> {
         trusted: &'a Cell<bool>,

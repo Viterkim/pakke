@@ -2,13 +2,11 @@ use super::{
     BASE, BLOCK, FIVE, Kind, Lane, Mode, PATCH, STEP, THREE,
     pack::{round, write_raw},
 };
-use crate::{Buffer, length_of, varint};
+use crate::{Buffer, Writer, length_of, varint};
 use core::array;
 
-/// Under this many it's quicker to do them one by one.
 pub const FEW: usize = 32;
 
-/// The numbers of one column, 64 of them every `stride`.
 pub struct Blocks<'a, L> {
     pub values: &'a [L],
     pub stride: usize,
@@ -23,7 +21,6 @@ impl<'a, L: Lane> Blocks<'a, L> {
         }
     }
 
-    /// The ones that are full. A loop over an array is a lot tighter than one over a slice.
     #[cfg_attr(fast, inline(always))]
     fn full(&self) -> impl Iterator<Item = &'a [L; BLOCK]> + use<'a, L> {
         self.values
@@ -43,7 +40,6 @@ impl<'a, L: Lane> Blocks<'a, L> {
     }
 }
 
-/// What the header of a column says.
 #[derive(Clone, Copy)]
 struct Plan<L> {
     mode: Mode,
@@ -53,23 +49,8 @@ struct Plan<L> {
     size: usize,
 }
 impl<L: Lane> Plan<L> {
-    #[cfg_attr(fast, inline(always))]
-    fn new(mode: Mode, width: u32, base: L, step: L, kind: Kind, count: usize) -> Self {
-        let based = 1 + length_of(signless(base, kind.signed));
-        let header = match mode {
-            Mode::Bits | Mode::Digits { .. } if base == L::ZERO => 1,
-            Mode::Bits | Mode::Digits { .. } => based,
-            Mode::Steps => based + length_of(signless(step, true)),
-            Mode::Patched { extra: _ } => based + 3,
-        };
-
-        Self {
-            mode,
-            width,
-            base,
-            step,
-            size: mode.bytes(width, count).unwrap_or(usize::MAX - header) + header,
-        }
+    fn smaller(self, other: Self) -> Self {
+        if other.size < self.size { other } else { self }
     }
 
     fn header(&self) -> u8 {
@@ -87,7 +68,6 @@ impl<L: Lane> Plan<L> {
     }
 }
 
-/// A signed number goes out as zigzag, so small ones stay small.
 fn signless<L: Lane>(value: L, signed: bool) -> u64 {
     if !signed {
         return value.wide();
@@ -106,20 +86,17 @@ fn ones<L: Lane>(width: u32) -> L {
     L::narrow(u64::MAX.checked_shr(64 - width).unwrap_or(0))
 }
 
-/// The bit that makes a number negative.
 fn top<L: Lane>() -> L {
     L::narrow(1 << (L::BITS - 1))
 }
 
-/// The lowest and the highest one. They're counted from the lowest the type has, so they compare
-/// like the numbers do when there's negative ones.
+/// Both have the sign bit flipped, so the negative numbers are the low ones.
 #[derive(Clone, Copy)]
 struct Range<L> {
     low: L,
     high: L,
 }
 impl<L: Lane> Range<L> {
-    // Knowing there's 64 of them only gets every loop unrolled into a few KB.
     #[inline(never)]
     fn of(values: &[L], sign: L) -> Self {
         let mut low = L::MAX;
@@ -136,9 +113,8 @@ impl<L: Lane> Range<L> {
         round(bits(self.high.minus(self.low)))
     }
 
-    /// The first ones tell how many bits it takes. Checking that the rest fit is a lot less work
-    /// than finding their range, so that comes first, with the bits they had left over used as
-    /// room on both sides.
+    /// The range can come out wider than the numbers are. Checking that they fit the bits of the first
+    /// block is a lot cheaper than finding the exact one.
     #[inline(never)]
     fn extend<I: Iterator<Item = [L; BLOCK]>>(
         self,
@@ -196,7 +172,6 @@ impl<L: Lane> Range<L> {
     }
 }
 
-/// The step up to each number from the one before it.
 #[inline(never)]
 fn steps<L: Lane>(block: &[L; BLOCK], before: L) -> [L; BLOCK] {
     let mut steps = *block;
@@ -210,33 +185,51 @@ fn steps<L: Lane>(block: &[L; BLOCK], before: L) -> [L; BLOCK] {
 struct Planner<'b, 'a, L> {
     blocks: &'b Blocks<'a, L>,
     kind: Kind,
-    /// The bit that's flipped to make negative numbers the low ones.
     sign: L,
 }
-impl<L: Lane> Planner<'_, '_, L> {
-    #[cfg_attr(fast, inline(always))]
-    fn plan(&self, mode: Mode, width: u32, base: L, step: L) -> Plan<L> {
-        Plan::new(mode, width, base, step, self.kind, self.blocks.count)
+impl<'b, 'a, L: Lane> Planner<'b, 'a, L> {
+    fn new(blocks: &'b Blocks<'a, L>, kind: Kind) -> Self {
+        let sign = if kind.signed { top() } else { L::ZERO };
+        Self { blocks, kind, sign }
     }
 
-    fn best(&self) -> Plan<L> {
-        // The last bytes of an array don't fill the word they're in.
-        let whole = 64 - self.kind.span.leading_zeros();
-        let raw = self.plan(Mode::Bits, round(whole), L::ZERO, L::ZERO);
-        let count = self.blocks.count;
-        let mut best = raw;
+    #[cfg_attr(fast, inline(always))]
+    fn plan(&self, mode: Mode, width: u32, base: L, step: L) -> Plan<L> {
+        let with_base = 1 + length_of(signless(base, self.kind.signed));
+        let header = match mode {
+            Mode::Bits | Mode::Digits { .. } if base == L::ZERO => 1,
+            Mode::Bits | Mode::Digits { .. } => with_base,
+            Mode::Steps => with_base + length_of(signless(step, true)),
+            Mode::Patched { .. } => with_base + 3,
+        };
+        let data = mode
+            .bytes(width, self.blocks.count)
+            .unwrap_or(usize::MAX - header);
 
+        Plan {
+            mode,
+            width,
+            base,
+            step,
+            size: header + data,
+        }
+    }
+
+    fn raw(&self) -> Plan<L> {
+        let whole = 64 - self.kind.span.leading_zeros();
+        self.plan(Mode::Bits, round(whole), L::ZERO, L::ZERO)
+    }
+
+    fn packed(&self, raw: Plan<L>) -> Plan<L> {
         let Some(first) = self.blocks.full().next() else {
             return self.few(raw);
         };
 
-        if let Some(same) = self.mostly_one(first) {
-            // Less than a bit each, nothing else gets there.
-            if same.size <= count / 8 {
-                return same;
-            }
-            best = same;
-        }
+        let mut best = match self.mostly_one(first) {
+            Some(plan) if plan.size <= self.blocks.count / 8 => return plan,
+            Some(plan) => plan,
+            None => raw,
+        };
 
         let range = Range::of(first, self.sign);
         let step = if L::BITS > 8 {
@@ -246,16 +239,15 @@ impl<L: Lane> Planner<'_, '_, L> {
             None
         };
 
-        // Two bits less each is what makes adding them up worth it.
         let step = step.filter(|step| step.width() <= self.kind.worth.into());
-        if let Some(step) = step
-            && step.width() + 2 <= range.width()
-            && let Some(steps) = self.steps(step, first[0], range.width() - 2)
-        {
-            return self.smallest(best, steps);
+        let try_steps = |width: u32| {
+            let step = step.filter(|step| step.width() + 2 <= width)?;
+            self.steps(step, first[0], width - 2)
+        };
+        if let Some(steps) = try_steps(range.width()) {
+            return best.smaller(steps);
         }
 
-        // Looking at the rest only makes it wider, so some of them are settled by now.
         let widest = range.low == L::ZERO && range.high.wide() == self.kind.span;
         let range = if widest || range.width() > self.kind.worth.into() {
             range
@@ -270,16 +262,13 @@ impl<L: Lane> Planner<'_, '_, L> {
             self.bits(range)
         };
 
-        if let Some(step) = step
-            && step.width() + 2 <= bits.width
-            && let Some(steps) = self.steps(step, first[0], bits.width - 2)
-        {
-            return self.smallest(best, steps);
+        if let Some(steps) = try_steps(bits.width) {
+            return best.smaller(steps);
         }
 
-        best = self.smallest(best, bits);
+        best = best.smaller(bits);
         if let Some(patched) = self.mostly_small(first, range, bits.width) {
-            best = self.smallest(best, patched);
+            best = best.smaller(patched);
         }
 
         if best.width > self.kind.worth.into() || best.size >= raw.size {
@@ -288,11 +277,6 @@ impl<L: Lane> Planner<'_, '_, L> {
         best
     }
 
-    fn smallest(&self, best: Plan<L>, other: Plan<L>) -> Plan<L> {
-        if other.size < best.size { other } else { best }
-    }
-
-    /// Under 64 of them, where a pass over them costs less than a clever guess.
     fn few(&self, raw: Plan<L>) -> Plan<L> {
         let values = self.blocks.last();
         let mut best = self.bits(Range::of(values, self.sign));
@@ -314,7 +298,7 @@ impl<L: Lane> Planner<'_, '_, L> {
             if range.width() + 2 <= best.width {
                 let step = range.low.flip(top());
                 let steps = self.plan(Mode::Steps, range.width(), values[0], step);
-                best = self.smallest(best, steps);
+                best = best.smaller(steps);
             }
         }
 
@@ -329,10 +313,9 @@ impl<L: Lane> Planner<'_, '_, L> {
         let base = low.flip(self.sign);
         let mut best = self.plan(Mode::Bits, range.width(), base, L::ZERO);
 
-        // Counting from 0 saves the base, and the reader adding it.
-        let zero = low >= self.sign;
+        let nonnegative = low >= self.sign;
         let above = high.minus(self.sign);
-        if zero && base != L::ZERO {
+        if nonnegative && base != L::ZERO {
             let zero = self.plan(Mode::Bits, round(bits(above)), L::ZERO, L::ZERO);
             if zero.size <= best.size {
                 best = zero;
@@ -346,12 +329,12 @@ impl<L: Lane> Planner<'_, '_, L> {
                 _ => None,
             };
             if let Some((mode, most)) = digits {
-                let base = if zero && above.wide() <= most {
+                let base = if nonnegative && above.wide() <= most {
                     L::ZERO
                 } else {
                     base
                 };
-                best = self.smallest(best, self.plan(mode, 0, base, L::ZERO));
+                best = best.smaller(self.plan(mode, 0, base, L::ZERO));
             }
         }
         best
@@ -361,7 +344,6 @@ impl<L: Lane> Planner<'_, '_, L> {
     fn steps(&self, first: Range<L>, start: L, most: u32) -> Option<Plan<L>> {
         let before = start.minus(first.low.flip(top()));
 
-        // The first number has no step, so it gets one that fits.
         let blocks = || {
             self.blocks.full().scan(before, |before, block| {
                 let steps = steps(block, *before);
@@ -387,7 +369,6 @@ impl<L: Lane> Planner<'_, '_, L> {
         (width <= most).then(|| self.plan(Mode::Steps, width, start, range.low.flip(top())))
     }
 
-    /// When nearly all of them are the same number, only the others get written.
     #[inline(never)]
     fn mostly_one(&self, first: &[L; BLOCK]) -> Option<Plan<L>> {
         let [a, b, c] = [first[0], first[BLOCK / 3], first[BLOCK * 2 / 3]];
@@ -401,14 +382,12 @@ impl<L: Lane> Planner<'_, '_, L> {
         self.patched(0, most)
     }
 
-    /// When most of them are small, the few big ones don't get to decide how wide all of them are.
     #[inline(never)]
     fn mostly_small(&self, first: &[L; BLOCK], range: Range<L>, width: u32) -> Option<Plan<L>> {
         if width < 4 {
             return None;
         }
 
-        // Counting how many have either of the top two bits is quick, and most columns stop here.
         let base = if range.low >= self.sign && bits(range.high.minus(self.sign)) <= width {
             L::ZERO
         } else {
@@ -484,7 +463,7 @@ impl<L: Lane> Planner<'_, '_, L> {
     }
 }
 
-/// What `width` bits have no room for. With none at all it's what makes it different from the base.
+/// With width 0 this is the xor with the base, `Patches::apply` flips it back.
 #[cfg_attr(fast, inline(always))]
 fn above<L: Lane>(value: L, base: L, width: u32) -> L {
     if width == 0 {
@@ -494,20 +473,50 @@ fn above<L: Lane>(value: L, base: L, width: u32) -> L {
     }
 }
 
-/// Writes one column. The reader knows how many there are, so that's not in it.
-pub fn write_numbers<L: Lane>(blocks: &Blocks<'_, L>, kind: Kind, bytes: &mut Buffer) {
+pub fn write_numbers<L: Lane>(blocks: &Blocks<'_, L>, kind: Kind, writer: &mut Writer) {
     if blocks.count == 0 {
         return;
     }
 
-    let sign = if kind.signed { top() } else { L::ZERO };
-    let plan = Planner { blocks, kind, sign }.best();
+    // `max_len` counts on a column never being longer than the raw one.
+    let planner = Planner::new(blocks, kind);
+    let raw = planner.raw();
+    let plan = planner.packed(raw).smaller(raw);
+    if writer.skips {
+        match plan.mode {
+            Mode::Bits | Mode::Steps | Mode::Digits { .. } => {
+                writer.skipped += plan.size;
+                return;
+            }
+            Mode::Patched { .. } => (),
+        }
+    }
 
-    // The last eight get packed whole, and that writes 8 bytes past them.
+    let bytes = &mut writer.bytes;
+    let start = bytes.len();
+    write_planned(blocks, kind, &plan, bytes);
+
+    // The size of the patches is a guess, so this can still end up longer than raw.
+    if bytes.len() - start > raw.size {
+        bytes.truncate(start);
+        write_planned(blocks, kind, &raw, bytes);
+    }
+}
+
+fn write_planned<L: Lane>(blocks: &Blocks<'_, L>, kind: Kind, plan: &Plan<L>, bytes: &mut Buffer) {
+    let raw = plan.mode == Mode::Bits && plan.width == L::BITS;
+    if raw && blocks.stride == BLOCK && cfg!(target_endian = "little") {
+        bytes.push(plan.header());
+        bytes.extend_from_slice(bytemuck::cast_slice(&blocks.values[..blocks.count]));
+        return;
+    }
+
+    // Packing writes 8 bytes past the end, and the last eight numbers go out whole.
     let room = plan.width as usize + 8;
     let size = plan.mode.bytes(plan.width, blocks.count).unwrap_or(0);
 
-    // What the patches take is a guess and can be thousands too many, so a buffer only grows for that when it has to grow anyway.
+    // The guess for the patches can be thousands of bytes too many, so it only counts when the buffer
+    // has to grow anyway.
     if bytes.capacity() - bytes.len() < size.saturating_add(room) {
         bytes.reserve(plan.size.saturating_add(room));
     }
@@ -526,26 +535,17 @@ pub fn write_numbers<L: Lane>(blocks: &Blocks<'_, L>, kind: Kind, bytes: &mut Bu
         }
         Mode::Patched { extra } => {
             varint(bytes, base);
-            return write_patched(blocks, &plan, extra, bytes);
+            bytes.push(extra);
         }
     }
 
-    let raw = plan.mode == Mode::Bits && plan.width == L::BITS;
-    if raw && blocks.stride == BLOCK && cfg!(target_endian = "little") {
-        let values = &blocks.values[..blocks.count];
-        bytes.extend_from_slice(bytemuck::cast_slice(values));
-        return;
-    }
-
-    let bits = match plan.mode {
-        Mode::Bits | Mode::Steps => true,
-        Mode::Digits { .. } | Mode::Patched { .. } => false,
-    };
-    if bits && plan.width == 0 {
-        return;
-    }
-    if bits && blocks.count < FEW && !raw {
-        return write_few(blocks.last(), &plan, bytes);
+    if let Mode::Bits | Mode::Steps = plan.mode {
+        if plan.width == 0 {
+            return;
+        }
+        if blocks.count < FEW && !raw {
+            return write_few(blocks.last(), plan, bytes);
+        }
     }
 
     let start = bytes.len();
@@ -558,13 +558,18 @@ pub fn write_numbers<L: Lane>(blocks: &Blocks<'_, L>, kind: Kind, bytes: &mut Bu
                 write_raw(block, out);
             }
         }
-        Mode::Bits | Mode::Patched { .. } => write_bits(blocks, plan.base, plan.width, out),
-        Mode::Steps => write_steps(blocks, &plan, out),
+        Mode::Bits => write_bits(blocks, plan.base, plan.width, out),
+        Mode::Patched { .. } => write_low_bits(blocks, plan.base, plan.width, out),
+        Mode::Steps => write_steps(blocks, plan, out),
         Mode::Digits { .. } if L::BITS > 8 => {}
         Mode::Digits { radix: 3, each: _ } => write_digits::<L, 5>(blocks, plan.base, 3, out),
         Mode::Digits { radix, each: _ } => write_digits::<L, 3>(blocks, plan.base, radix, out),
     }
     bytes.truncate(start + size);
+
+    if let Mode::Patched { extra } = plan.mode {
+        write_patches(blocks, plan, extra, bytes);
+    }
 }
 
 #[inline(never)]
@@ -607,7 +612,6 @@ fn write_bits<L: Lane>(blocks: &Blocks<'_, L>, base: L, width: u32, out: &mut [u
     }
 }
 
-/// One at a time, the loops that do eight have a lot to get ready before they start.
 fn write_few<L: Lane>(values: &[L], plan: &Plan<L>, bytes: &mut Buffer) {
     let steps = plan.mode == Mode::Steps;
     let mut below = if steps {
@@ -661,7 +665,6 @@ fn write_steps<L: Lane>(blocks: &Blocks<'_, L>, plan: &Plan<L>, out: &mut [u8]) 
     );
 }
 
-/// Each block starts on a byte, so nobody has to remember half of one.
 fn write_digits<L: Lane, const EACH: usize>(
     blocks: &Blocks<'_, L>,
     base: L,
@@ -669,7 +672,6 @@ fn write_digits<L: Lane, const EACH: usize>(
     out: &mut [u8],
 ) {
     let size = BLOCK.div_ceil(EACH);
-    // One multiplication does all of them, the last byte that has every digit in it is the sum.
     let powers = (0..EACH as u32).fold(0, |powers, index| {
         powers | u64::from(radix).pow(index) << (8 * (EACH as u32 - 1 - index))
     });
@@ -688,18 +690,8 @@ fn write_digits<L: Lane, const EACH: usize>(
     }
 }
 
-/// The bits of all of them, then how many bytes the patches take and those. Each one has how many
-/// rows it skips and the bits its row is missing.
-fn write_patched<L: Lane>(blocks: &Blocks<'_, L>, plan: &Plan<L>, extra: u8, bytes: &mut Buffer) {
+fn write_patches<L: Lane>(blocks: &Blocks<'_, L>, plan: &Plan<L>, extra: u8, bytes: &mut Buffer) {
     let Plan { width, base, .. } = *plan;
-    bytes.push(extra);
-
-    let size = plan.mode.bytes(width, blocks.count).unwrap_or(0);
-    let start = bytes.len();
-    bytes.resize(start + size + width as usize + 8, 0);
-    write_low_bits(blocks, base, width, &mut bytes[start..]);
-    bytes.truncate(start + size);
-
     let length = bytes.len();
     bytes.push(0);
 
@@ -711,7 +703,6 @@ fn write_patched<L: Lane>(blocks: &Blocks<'_, L>, plan: &Plan<L>, extra: u8, byt
             *missing = above(value, base, width);
         }
 
-        // Nearly all of them fit, so it's quicker to find that out for a few at once.
         for few in missing.as_chunks::<8>().0 {
             if few.iter().fold(L::ZERO, |any, &missing| any.or(missing)) != L::ZERO {
                 for (index, &missing) in few.iter().enumerate() {
@@ -726,7 +717,6 @@ fn write_patched<L: Lane>(blocks: &Blocks<'_, L>, plan: &Plan<L>, extra: u8, byt
         }
     }
 
-    // Most of the time there's less than 128 bytes of them and the length fits where it is.
     let patches = length + 1..bytes.len();
     let size = patches.len() as u64;
     let more = length_of(size) - 1;

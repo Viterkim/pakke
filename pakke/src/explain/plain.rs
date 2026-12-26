@@ -68,7 +68,6 @@ impl Trace<'_> {
         }
     }
 
-    /// Reads the real thing, so whatever's wrong with it comes out the way it does in decode.
     fn read(&mut self, ty: &Schema) -> Result<(), PakError> {
         let Some(read) = ty.read else {
             return self.skip(ty);
@@ -86,21 +85,12 @@ impl Trace<'_> {
         result
     }
 
-    /// The same for a value of our own that maybe nobody can read back.
     fn skip(&mut self, ty: &Schema) -> Result<(), PakError> {
-        let start = self.reader.position();
         match ty.form {
-            Form::Opaque => {
-                let Some((range, secrets)) = self.notes.take(start) else {
-                    return Err(PakError::invalid("nobody wrote down where this ends", None));
-                };
-                self.reader.take(range.len())?;
-                secrets.into_iter().for_each(|secret| self.hide(secret));
-            }
-            Form::Secret => {
+            Form::Opaque | Form::Secret => {
                 let bytes = self.reader.slice()?;
                 let end = self.reader.position();
-                self.hide(end - bytes.len()..end);
+                self.hide_noted(end - bytes.len()..end);
             }
             _ if ty.text => {
                 self.reader.slice()?;
@@ -160,7 +150,6 @@ impl Trace<'_> {
 
     fn variant(&mut self, ty: &Schema) -> Result<(), Stop> {
         let tag = match ty.variants.len() {
-            // Nothing reads as one of these, let it say so itself.
             0 => return Ok(self.read(ty)?),
             1..=128 => usize::from(self.reader.byte()?),
             _ => self.reader.length()?,
@@ -183,7 +172,7 @@ impl Trace<'_> {
         self.covered(cover, |trace| trace.fields(&variant.fields))
     }
 
-    /// The tags in a value of our own are right.
+    /// A value we wrote ourselves has the right tag, so there's nothing to hide.
     pub fn variant_cover(&mut self, ty: &Schema, tag: usize) -> Cover {
         match ty.read {
             Some(_) if cfg!(feature = "zeroize") => ty.cover(tag, &mut self.schemas),
@@ -243,7 +232,6 @@ impl Trace<'_> {
         self.covered(cover, |trace| trace.deeper(levels, inside))
     }
 
-    /// What an item of a list takes, a bit less than that for a map.
     pub fn item(&mut self, ty: &Schema) -> (usize, usize) {
         let mut slot = 0usize;
         let mut levels = 0;
@@ -282,7 +270,6 @@ impl Trace<'_> {
         Ok(())
     }
 
-    /// Bytes, bools and floats go after each other without anything in between.
     fn short(&mut self, item: &Schema, count: usize) -> Result<(), Stop> {
         let ty = item.name.as_str();
         let size = match ty {

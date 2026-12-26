@@ -31,11 +31,12 @@ pub fn render<T: Encode>(value: &T, snapshot: bool) -> Result<String, (PakError,
     }))
 }
 
-/// Shows which bytes belong to which field of `T`, as far as it can read them and where it got stuck.
+/// Shows which bytes belong to which field of `T`, even when [`decode`](crate::decode())
+/// fails. You get as far as pakke could read and the offset where it got stuck.
 ///
-/// These can come from anywhere, so when an enum has a `#[pak(secret)]` in one variant the text and the lists in the
-/// others stay hidden. With a wrong tag the secret would be in there. When the message is broken and `T` has a secret
-/// you only get the names, the places and the reason.
+/// A wrong enum tag could make a password look like a username, so when a variant has a secret
+/// the text and lists in the other ones are hidden too. A broken message with a secret only
+/// shows names, offsets and the reason.
 pub fn explain_bytes<T: Pak>(bytes: &[u8]) -> String {
     let levels = const { own_levels::<T>() };
     Budget::with(|budget| {
@@ -100,8 +101,6 @@ fn walk(
     trace.output
 }
 
-/// What decode said about the message. The walk after it only prints, so it doesn't have to know
-/// about `max_len`, conversions or anything else that can turn a value down.
 struct Refusal {
     error: PakError,
     reason: String,
@@ -120,7 +119,8 @@ impl Refusal {
                     depth: budget.depth.get(),
                     secret: false,
                 };
-                let result = schema::read::<T>(&mut reader);
+                let read = || schema::read::<T>(&mut reader);
+                let result = budget.limited::<T, _>(bytes.len(), read);
                 at = reader.position();
 
                 result?;
@@ -136,11 +136,8 @@ impl Refusal {
     }
 }
 
-/// Why the walk ended early.
 enum Stop {
-    /// It can't read the next thing.
     Stuck(PakError),
-    /// It can, but decode didn't get this far.
     Passed,
 }
 impl From<PakError> for Stop {
@@ -149,8 +146,8 @@ impl From<PakError> for Stop {
     }
 }
 
-/// Decode opens all the columns of a table before it reads the long ones. One of those with the
-/// right mistake in it did it when the rest of the table opens, otherwise it's a later one.
+/// Decode opens all the columns of a table before it reads the long ones, so a mistake in a long one
+/// only counts when the rest of the table opens.
 struct Suspect {
     error: PakError,
     path: String,
@@ -164,19 +161,15 @@ struct Trace<'a> {
     bytes: &'a [u8],
     schemas: Schemas,
     refusal: Option<Refusal>,
-    /// There can be a secret in what we didn't get to.
     secret: bool,
     snapshot: bool,
-    /// For a value we just wrote ourselves.
     notes: Notes,
     cover: Cover,
-    /// Bytes from secrets, in order and never touching each other.
+    /// In order and never touching each other, `byte` does a binary search in here.
     stars: Vec<Range<usize>>,
     path: String,
-    /// Where the path of a row in the table starts.
     row: usize,
     output: String,
-    /// How long the output was when we came to the end of what decode read.
     passed: Option<usize>,
     suspect: Option<Suspect>,
     label: String,
@@ -195,11 +188,35 @@ pub fn reason(error: &PakError) -> String {
         PakReason::TooMuchMemory { max } => format!("over {max} bytes of memory"),
         PakReason::Allocation { error, .. } => error.to_string(),
         PakReason::Truncated => "truncated".into(),
+        PakReason::Empty => "an empty file".into(),
+        PakReason::NotSaved { start } => format!("not a file from save, it starts with {start}"),
+        PakReason::CutOff { bytes, all: None } => format!("cut off after {bytes} bytes"),
+        PakReason::CutOff {
+            bytes,
+            all: Some(all),
+        } => format!("cut off after {bytes} of {all} bytes"),
+        PakReason::OtherType { saved, wanted } => {
+            format!("there's a {saved} in the file and no {wanted}")
+        }
+        PakReason::NoFile { path } => format!("there's no {path}"),
+        PakReason::File { path, msg, error } => format!("couldn't {msg} {path}, {error}"),
+        PakReason::NotFlushed { path, error } => {
+            format!("{path} is saved, but a power cut can still undo that, {error}")
+        }
+        PakReason::OldCache { wanted } => format!("{wanted} has changed since this was cached"),
+        PakReason::OtherFormat { format } => {
+            format!("it's from another pakke with format {format}")
+        }
+        PakReason::UnsaidSecret { msg } => msg.to_string(),
         PakReason::Invalid { msg, got: None } => msg.to_string(),
         PakReason::Invalid {
             msg,
             got: Some(got),
         } => format!("{msg}, got {got}"),
-        PakReason::Refused { error } => error.to_string(),
+        PakReason::Broken => {
+            "something in the file has changed since it was saved, a flipped bit or a bad copy"
+                .into()
+        }
+        PakReason::TypeChanged { error } | PakReason::ValueRefused { error } => error.to_string(),
     }
 }

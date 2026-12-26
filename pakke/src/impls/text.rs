@@ -2,11 +2,12 @@ use super::boxes::shared_size;
 #[cfg(feature = "arrayvec")]
 use crate::within;
 use crate::{
-    Encode, Failed, GetMax, MaxLen, Pak, PakError, Shape, Sink, Slots, Source, Walk, sealed::Sealed,
+    Encode, Failed, GetMax, Held, MaxLen, Most, Pak, PakError, Reader, Shape, Sink, Slots, Source,
+    Walk, length_of, sealed::Sealed,
 };
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc;
-use alloc::{borrow::Cow, boxed::Box, rc::Rc, string::String};
+use alloc::{borrow::Cow, boxed::Box, rc::Rc, string::String, vec::Vec};
 #[cfg(feature = "arrayvec")]
 use arrayvec::ArrayString;
 #[cfg(all(feature = "zeroize", feature = "std"))]
@@ -16,7 +17,6 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
 
-/// Any of these can be on the other end.
 const ANY: usize = shared_size::<u8>(16);
 
 macro_rules! text {
@@ -34,12 +34,14 @@ macro_rules! text {
             .to_str()
             .ok_or_else(|| PakError::new("path isn't valid UTF8"))?
     };
-    // For the ones that borrow.
     (@send $ty:ty, $label:expr, $inline:expr, $(const $n:ident)?, $(($kind:ident))?, { $($more:tt)* }) => {
         impl $(<const $n: usize>)? Encode for $ty {
+            type Bytes = Vec<u8>;
+
             const INLINE: usize = $inline;
             const STACK: usize = 0;
             const SLOTS: Slots = Slots::TEXT;
+            const MOST: Most = Most::limited(Self::HELD, usize::MAX);
 
             fn wire_shape(shape: &mut impl Shape) {
                 shape.leaf(format_args!($label $(, $n)?));
@@ -51,7 +53,8 @@ macro_rules! text {
 
             #[inline]
             fn initial_capacity(&self) -> usize {
-                self.max_len_count().saturating_add(2)
+                let length = self.max_len_count();
+                length + length_of(length as u64)
             }
 
             #[cfg_attr(fast, inline(always))]
@@ -66,10 +69,18 @@ macro_rules! text {
         impl $(<const $n: usize>)? Sealed for $ty {}
         impl $(<const $n: usize>)? MaxLen for $ty {
             const UNIT: &'static str = "bytes";
+            const HELD: Held = Held {
+                $(room: $n,)?
+                ..Held::TEXT
+            };
 
             #[inline]
             fn max_len_count(&self) -> usize {
                 text!(@len self $(, $kind)?)
+            }
+
+            fn count_in(reader: &mut Reader<'_>) -> Result<usize, PakError> {
+                reader.length()
             }
         }
     };

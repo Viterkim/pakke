@@ -1,6 +1,4 @@
-use super::{
-    CALL_MEMORY, Encode, Fill, Guard, PackedField, Pak, PakError, Sink, Source, opaque_size,
-};
+use super::{CALL_MEMORY, Encode, Failed, Fill, Guard, Pak, PakError, Sink, Source, opaque_size};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::{
     error::Error,
@@ -46,7 +44,7 @@ pub fn read_vec<'a, T, W: Pak, S: Source<'a>>(
     mut read: impl FnMut(&mut S, W) -> Result<T, PakError>,
 ) -> Result<Vec<T>, PakError> {
     let secret = source.is_secret();
-    // Taking a value out leaves its bytes behind, and a field in it can be secret when the list isn't.
+    // `pop` leaves the bytes of a value behind, and a field in it can be secret when the list isn't.
     let mut pending = Guard::new(&mut values, |values, _| values.wipe(true), secret);
     source
         .budget()
@@ -64,7 +62,6 @@ pub fn read_vec<'a, T, W: Pak, S: Source<'a>>(
     Ok(result)
 }
 
-/// What a reference points at, because the other end has that in the field.
 pub struct Owned<T: ?Sized>(PhantomData<T>);
 impl<T> Owned<T> {
     pub const SIZE: usize = opaque_size::<T>();
@@ -74,12 +71,10 @@ pub trait Unsized {
 }
 impl<T: ?Sized> Unsized for Owned<T> {}
 
-/// The field can keep all of what got sent, like a `Box` around a big array, and it only looks like a pointer.
 pub const fn kept<W: Encode>(size: usize) -> usize {
     W::INLINE.saturating_sub(size)
 }
 
-/// For the call, whatever the field takes. Here it's paid with the row and not one by one.
 pub const fn inline_size(size: usize) -> usize {
     if size > CALL_MEMORY {
         size
@@ -88,8 +83,6 @@ pub const fn inline_size(size: usize) -> usize {
     }
 }
 
-/// Counts what [`kept`] says. A value that doesn't fit the budget could be a secret, and nobody else
-/// has it yet.
 pub fn charge<'a, T, W: Pak, S: Source<'a>>(source: &S, value: W) -> Result<W, PakError> {
     let mut value = value;
     if let Err(error) = source
@@ -102,17 +95,13 @@ pub fn charge<'a, T, W: Pak, S: Source<'a>>(source: &S, value: W) -> Result<W, P
     Ok(value)
 }
 
-pub fn copy<T: PackedField>(value: T) -> T {
-    value
-}
-
 #[diagnostic::on_unimplemented(
     message = "pakke can't send `{Self}` as `{W}`",
     note = "for String, implement Display on `{Self}`",
-    note = "for other types, implement `Into<{W}>` for `&{Self}` or `Clone + Into<{W}>` for `{Self}`",
+    note = "for other types, implement `Into<{W}>` for `&{Self}` or `Clone + Into<{W}>` for `{Self}`, with `#[pak(remote = ..)]` on a copy of the type pakke does that",
     note = "in a generic type the one for `&{Self}` needs a `#[pak(bound = \"...\")]` on the type. That's `T: Pak + Clone` when your `From` for a `&Thing<T>` asks for a `T: Clone`, and `for<'a> &'a T: Into<{W}>, T: From<{W}>` when the field is the `T`"
 )]
-pub trait ToWire<W, const TEXT: bool> {
+pub trait ToWire<W, const TEXT: bool, Kind = ()> {
     fn to_wire(&self) -> Result<W, PakError>;
 }
 impl<T: Display> ToWire<String, true> for T {
@@ -133,9 +122,11 @@ impl<T: Display> ToWire<String, true> for T {
     }
 }
 #[diagnostic::do_not_recommend]
-impl<T: Clone + Into<W>, W> ToWire<W, false> for T {
+impl<T: Clone + TryInto<W, Error: Reason<Kind, Err: Into<Boxed>>>, W, Kind> ToWire<W, false, Kind>
+    for T
+{
     fn to_wire(&self) -> Result<W, PakError> {
-        Ok(self.clone().into())
+        self.clone().try_into().map_err(refused)
     }
 }
 
@@ -158,6 +149,28 @@ impl<T: FromStr<Err: Reason<Kind, Err: Into<Boxed>>>, Kind> FromWire<String, tru
 impl<T: TryFrom<W, Error: Reason<Kind, Err: Into<Boxed>>>, W, Kind> FromWire<W, false, Kind> for T {
     fn from_wire(value: W) -> Result<Self, PakError> {
         T::try_from(value).map_err(refused)
+    }
+}
+
+pub fn check<T, E: Reason<Kind, Err: Into<Boxed>>, Kind>(
+    value: &T,
+    check: impl FnOnce(&T) -> Result<(), E>,
+) -> Result<(), PakError> {
+    check(value).map_err(refused)
+}
+
+pub fn read_checked<'a, T: Pak, S: Source<'a>>(
+    source: &S,
+    value: T,
+    checked: Result<(), PakError>,
+) -> Result<T, Failed> {
+    let mut value = value;
+    match checked {
+        Ok(()) => Ok(value),
+        Err(error) => {
+            value.wipe(source.is_secret());
+            Err(source.fail(error))
+        }
     }
 }
 
@@ -191,24 +204,34 @@ impl<T> SendAs<'_, T, String> {
     }
 }
 
-pub trait Borrowed<W> {
+pub trait Borrowed<W, Kind> {
     fn send(self) -> Result<W, PakError>;
 }
-impl<'a, T, W> Borrowed<W> for SendAs<'a, T, W>
+impl<'a, T, W, Kind> Borrowed<W, Kind> for SendAs<'a, T, W>
 where
-    &'a T: Into<W>,
+    &'a T: TryInto<W, Error: Reason<Kind, Err: Into<Boxed>>>,
 {
     fn send(self) -> Result<W, PakError> {
-        Ok(self.0.into())
+        self.0.try_into().map_err(refused)
+    }
+}
+
+/// rustc checks a plain `T: Clone` bound right away, this one only when somebody uses it.
+pub trait Cloning<'x> {
+    fn cloned(&self) -> Self;
+}
+impl<T: Clone> Cloning<'_> for T {
+    fn cloned(&self) -> Self {
+        self.clone()
     }
 }
 
 pub trait Cloned<T, W> {
     const TEXT: bool = false;
 
-    fn send(&self) -> Result<W, PakError>
+    fn send<Kind>(&self) -> Result<W, PakError>
     where
-        T: ToWire<W, false>;
+        T: ToWire<W, false, Kind>;
 
     fn read<Kind>(value: W) -> Result<T, PakError>
     where
@@ -218,9 +241,9 @@ pub trait Cloned<T, W> {
     }
 }
 impl<T, W> Cloned<T, W> for SendAs<'_, T, W> {
-    fn send(&self) -> Result<W, PakError>
+    fn send<Kind>(&self) -> Result<W, PakError>
     where
-        T: ToWire<W, false>,
+        T: ToWire<W, false, Kind>,
     {
         self.0.to_wire()
     }

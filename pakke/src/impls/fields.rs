@@ -1,4 +1,5 @@
-use crate::{Encode, Failed, Pak, PakError, Shape, Sink, Slots, Source, Walk};
+use crate::{Encode, Failed, Most, Pak, PakError, Shape, Sink, Slots, Source, Walk};
+use alloc::vec::Vec;
 #[cfg(feature = "zeroize")]
 use core::mem;
 use core::{
@@ -12,15 +13,18 @@ use core::{
 #[cfg(feature = "std")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Both halves for a type that goes out as these fields. Somebody can have a `Range` of their own, so the shape says whose it is.
 macro_rules! fields {
     ($name_of:literal, $type:ident $(<$param:ident>)?, |$value:ident| { $($name:ident: $ty:ty = $get:expr),+ $(,)? }
         $(skip($skipped:ty))? $(check $check:block)? $(wipe |$wiped:ident, $secret:ident| $wipe:block)? => $build:expr
     ) => {
         impl $(<$param: $crate::Encode>)? $crate::Encode for $type $(<$param>)? {
+            type Bytes = together!($(<$ty as $crate::Encode>::Bytes),+);
+
+            const SHOWS: bool = $(<$ty as $crate::Encode>::SHOWS)||+;
             const INLINE: usize = $crate::aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[$(<$ty>::INLINE,)+ $(<$skipped>::INLINE)?]]);
             const STACK: usize = $crate::stack_size(Self::INLINE, &[&[$(<$ty>::STACK),+]]);
             const SLOTS: $crate::Slots = $crate::Slots::sum(&[$(<$ty>::SLOTS),+]);
+            const MOST: $crate::Most = $crate::Most::fields(&[$(<$ty>::MOST),+]);
             const BORROWS: bool = $(<$ty>::BORROWS)||+;
             const ALIGN: usize = $crate::alignment::<Self>(Self::BORROWS, &[$(<$ty>::ALIGN),+]);
 
@@ -121,7 +125,10 @@ fields!("std::SocketAddrV6", SocketAddrV6, |addr| {
 } => Ok(Self::new(ip, port, flowinfo, scope_id)));
 
 impl Encode for SocketAddr {
+    type Bytes = Vec<u8>;
+
     const INLINE: usize = size_of::<Self>();
+    const MOST: Most = Most::variants(&[SocketAddrV4::MOST, SocketAddrV6::MOST]);
     const STACK: usize = 0;
     const SLOTS: Slots = Slots::variants(2, 2);
 
@@ -178,7 +185,6 @@ fields!("std::RangeInclusive", RangeInclusive<T>, |range| {
         return Err(PakError::new("cannot encode an exhausted RangeInclusive"));
     }
 } wipe |range, secret| {
-    // Nobody gets to change the ends while they're in there.
     if let (Some(start), Some(end)) = (T::empty(), T::empty()) {
         let (mut start, mut end) = mem::replace(range, start..=end).into_inner();
         start.wipe(secret);
@@ -199,7 +205,10 @@ fields!("std::Reverse", Reverse<T>, |wrapper| {
 } => Ok(Self(value)));
 
 impl<T: ?Sized> Encode for PhantomData<T> {
+    type Bytes = Vec<u8>;
+
     const INLINE: usize = 0;
+    const MOST: Most = Most::NOTHING;
     const STACK: usize = 0;
     const SLOTS: Slots = Slots::NONE;
 
@@ -226,7 +235,10 @@ impl<T: ?Sized> Pak for PhantomData<T> {
 }
 
 impl Encode for Ordering {
+    type Bytes = Vec<u8>;
+
     const INLINE: usize = 1;
+    const MOST: Most = Most::number(1);
     const STACK: usize = 0;
     const SLOTS: Slots = Slots::variants(3, 0);
 

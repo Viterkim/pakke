@@ -1,5 +1,6 @@
 use super::{
-    Buffer, Defaults, Failed, Fill, Guard, PakError, Parts, Shape, Sink, Slots, Source, Walk,
+    Buffer, Defaults, Failed, Fill, Guard, Most, PakError, Parts, SentBytes, Shape, Sink, Slots,
+    Source, Walk,
     impls::{array, wrong_length},
     slot,
     table::{CHUNK, read, write},
@@ -10,91 +11,105 @@ use arrayvec::ArrayVec;
 use core::ops::Range;
 use core::{any::type_name, cell::Cell, mem::ManuallyDrop};
 
-/// Something you can [`encode`](super::encode()), `#[derive(Pak)]` does it for you. It's its own trait because you can send something borrowed, but never read it back into a reference.
+/// The part of `#[derive(Pak)]` that lets you [send](super::encode()) a value. A struct that borrows its fields only
+/// gets this part, see [`trait@Pak`].
 ///
-/// When writing an impl by hand, go through [`Writer::write`] for nested fields so the depth and memory limits still apply.
-/// With `std`, [`pakke::encode`](super::encode()) calls in there count against the same depth and memory. With only `alloc` each call starts over, so limit how deep those go yourself.
+/// To pick your own bytes, implement [`encode_data`](Self::encode_data) and
+/// [`Pak::decode_data`] yourself.
 #[diagnostic::on_unimplemented(
     message = "pakke can't send `{Self}`",
     note = "put `#[derive(Pak)]` on it when it's your own type, or `#[pak(as = String)]` on the field when it's somebody else's",
-    note = "one you write by hand needs two impls, `encode_data` goes in `impl Encode` and `decode_data` in `impl Pak`"
+    note = "one you write by hand needs two impls, `encode_data` goes in `impl Encode` and `decode_data` in `impl Pak`",
+    note = "a type from `zeroize`, `uuid`, `jiff` or `arrayvec` needs the feature of pakke with that name",
+    note = "when it's a type parameter, put `#[pak(bound = \"A: Pak, B: Pak\")]` with all of them on the type"
 )]
 pub trait Encode: Sized {
-    /// Inline size counted when a collection or enum holds this type, assuming 8 byte pointers. One that borrows needs the number of the type that reads it, like `Money::INLINE` for a `MoneyRef`.
+    /// A `Vec<u8>`, or a `PakSecretBytes` when there's something in it that has to be wiped.
+    ///
+    /// Pakke can't see what your [`encode_data`](Self::encode_data) writes. When that's a secret and this is a
+    /// `Vec<u8>`, `encode` fails with [`UnsaidSecret`](super::PakReason::UnsaidSecret).
+    type Bytes: SentBytes;
+
+    /// How much room to count for this type in a collection or enum, assuming 8 byte
+    /// pointers. For a borrowed type use the size on the receiving end, e.g.
+    /// `Money::INLINE` for `MoneyRef`.
     const INLINE: usize = super::opaque_size::<Self>();
 
-    /// Memory charged for every value of a handwritten type. You can set this to 0 if its bytes already cover it, then it counts for 32 because reading it takes time too.
+    /// Memory to count per value when you implement `Encode` yourself. Set it to 0 when the bytes already cover it,
+    /// pakke still counts 32 bytes per call.
     const MEMORY: usize = Self::INLINE;
 
-    /// When you change a handwritten format or a type you encode in it, bump this so [`pakke::shape`](super::shape()) changes too.
+    /// Bump this when you change what [`encode_data`](Self::encode_data) writes, also when a type inside it changes.
+    /// [`shape`](super::shape()) can't see inside your function.
     const VERSION: usize = 0;
 
-    /// How much of this is on the stack while something inside it is read, 0 when nothing in it can nest.
-    /// We can't see into a handwritten one, so it's never 0, not even without fields.
     #[doc(hidden)]
     const STACK: usize = Self::INLINE.saturating_add(1);
 
     #[doc(hidden)]
     const SLOTS: Slots = Slots::STREAM;
 
-    /// The same for [`items`](Self::items).
     #[doc(hidden)]
     const ITEMS: Slots = Self::SLOTS;
 
-    /// It has its own `encode_data`, so it counts its own depth and memory.
+    #[doc(hidden)]
+    const MAX_BYTES: usize = usize::MAX;
+
+    #[doc(hidden)]
+    const MAX_ITEMS: usize = usize::MAX;
+
+    #[doc(hidden)]
+    const MOST: Most = Most::UNLIMITED;
+
     #[doc(hidden)]
     const HANDWRITTEN: bool = true;
 
-    /// It has `#[pak(secret)]` on the type.
     #[doc(hidden)]
     const SECRET: bool = false;
 
-    /// There's a reference in it, so its own size has nothing to do with what gets read on the other end.
+    #[doc(hidden)]
+    const SHOWS: bool = !Self::SECRET && <Self::Bytes as SentBytes>::SECRET;
+
     #[doc(hidden)]
     const BORROWS: bool = false;
 
-    /// The alignment on the other end, as far as it's over 16.
     #[doc(hidden)]
     const ALIGN: usize = align_of::<Self>();
 
-    /// An array of these goes in words.
     #[doc(hidden)]
     const BYTE: bool = false;
 
-    /// A list of arrays of these is as good as one long list.
     #[doc(hidden)]
     const FLAT: bool = false;
 
-    /// A list of these goes out all at once, so with references to them somebody has to [`copy`](Self::copy) them first.
     #[doc(hidden)]
     const BULK: bool = Self::FLAT;
 
-    /// How many rows of these a table has before the next one starts.
     #[doc(hidden)]
     const CHUNK: usize = CHUNK;
 
-    /// A shorter list of these goes without a table, that takes a lot longer than the few bytes are worth.
     #[doc(hidden)]
     const MIN_ROWS: usize = 32;
 
-    /// It borrows and nobody can read into it. Something with a skipped `&'static str` borrows too, that one can.
     #[doc(hidden)]
     const SENT_ONLY: bool = false;
 
-    /// Which fields have a `#[pak(default)]`, with the variant they're in. For one on the enum it's `Defaults::WHOLE`.
+    /// The variant and the field. For a `#[pak(default)]` on the enum it's `Defaults::WHOLE`.
     #[doc(hidden)]
     const DEFAULTS: &'static [(usize, usize)] = &[];
 
-    /// It has a `#[pak(skip)]` that takes memory.
+    #[doc(hidden)]
+    const RESETS: &'static [(usize, usize)] = &[];
+
     #[doc(hidden)]
     const SKIPS: bool = false;
 
-    /// The names from before, with the variant and the field like in [`DEFAULTS`](Self::DEFAULTS). It's `Defaults::WHOLE`
-    /// for the type itself, and `Defaults::VARIANT` in the place of the field for a variant.
+    /// The variant, the field and the old name. It's `Defaults::WHOLE` for the type itself, and `Defaults::VARIANT` in
+    /// the place of the field for a variant.
     #[doc(hidden)]
     const WAS: &'static [(usize, usize, &'static str)] = &[];
 
-    /// What [`shape`](super::shape()) knows it by, a reference has to look like what it points at.
+    /// The shape goes by this, so a reference has to give the name of what it points at.
     #[doc(hidden)]
     fn name() -> &'static str {
         type_name::<Self>()
@@ -105,7 +120,6 @@ pub trait Encode: Sized {
         shape.opaque::<Self>();
     }
 
-    /// What's in it when the type is a secret.
     #[doc(hidden)]
     fn open_shape(shape: &mut impl Shape) {
         Self::wire_shape(shape);
@@ -116,14 +130,11 @@ pub trait Encode: Sized {
         walk.stream();
     }
 
-    /// The same, for a list with nothing else in it.
     #[doc(hidden)]
     fn items(walk: &mut dyn Walk) {
         Self::columns(walk);
     }
 
-    /// Writes the fields with a default. For a type with parameters it's in [`Pak::defaults`], those can need a
-    /// `T: Default`.
     #[doc(hidden)]
     fn own_defaults(_: &mut Defaults<'_>) -> Result<(), PakError> {
         Ok(())
@@ -131,24 +142,22 @@ pub trait Encode: Sized {
 
     #[doc(hidden)]
     fn initial_capacity(&self) -> usize {
-        Self::INLINE.min(64)
+        let fields = Self::SLOTS.units.saturating_mul(2);
+        Self::INLINE.min(fields.clamp(64, 1024)) + 1
     }
 
-    /// Everything that isn't handwritten goes through these, for its own bytes and for its columns.
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
     fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
-        sink.stream()?.custom(self)
+        sink.sized(|writer| writer.custom(self))
     }
 
-    /// Without the length around it when the type is a secret.
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
     fn put_open<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
         self.put_in(sink)
     }
 
-    /// This for up to 64 rows at once when `SLOTS` is only numbers, a struct does it one field at a time.
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
     fn put_block<'v>(
@@ -161,30 +170,26 @@ pub trait Encode: Sized {
         block.each(Self::SLOTS, rows, |value, sink| value.put_in(sink))
     }
 
-    /// A list of these in a table.
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
     fn put_rows(values: &[Self], table: &mut write::Table, depth: usize) -> Result<(), PakError> {
         table.extend(values, depth)
     }
 
-    /// A list of these on its own.
     #[doc(hidden)]
     fn put_list(values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
         writer.rows(values)
     }
 
-    /// A list of arrays when they're `FLAT`.
     #[doc(hidden)]
     fn put_flat(_: usize, values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
         writer.rows(values)
     }
 
-    /// Both halves of a `VecDeque`, with the same bytes as a `Vec`.
     #[doc(hidden)]
     fn put_deque<S: Sink>(first: &[Self], second: &[Self], sink: &mut S) -> Result<(), PakError> {
-        let count = first.len() + second.len();
-        sink.entries(count, first.iter().chain(second), const { slot::<Self>() })
+        let values: Vec<_> = first.iter().chain(second).collect();
+        sink.list(&values, const { slot::<Self>() })
     }
 
     #[doc(hidden)]
@@ -196,13 +201,11 @@ pub trait Encode: Sized {
         sink.array(values)
     }
 
-    /// Only for the ones with `BULK`.
     #[doc(hidden)]
     fn copy(&self) -> Option<Self> {
         None
     }
 
-    /// Something to put where a value was when it has to come out to get wiped, or where one would be if it wasn't refused.
     #[doc(hidden)]
     fn empty() -> Option<Self> {
         None
@@ -211,45 +214,50 @@ pub trait Encode: Sized {
     #[doc(hidden)]
     fn wipe(&mut self, _secret: bool) {}
 
+    /// Use [`Writer::write`] for each value so they all count towards the same depth
+    /// and memory limits. Nested calls to [`encode`](super::encode()) only share
+    /// those with `std`. Without it each call starts over, so limit how deep those go yourself.
     fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError>;
 }
 
-/// Use `#[derive(Pak)]` on the types you send. Something that borrows only gets [`Encode`] from it.
+/// Derive `Pak` on a struct or enum to [encode](super::encode()) and [decode](super::decode()) it.
 ///
-/// When writing an impl by hand, go through [`Reader::read`] for nested fields so the depth and memory limits still apply. [`pakke::decode`](super::decode()) calls in there count against the same ones, but only with `std`.
-/// To reject a value in `decode_data`, return `Err(PakError::new("invalid tag"))`.
+/// A struct with borrowed fields can only be sent. To read it, derive `Pak` on another struct with `String` for `&str`,
+/// `Vec<T>` for `&[T]` and `T` for `&T`.
 #[diagnostic::on_unimplemented(
     message = "pakke can't read `{Self}`",
     note = "something borrowed can only be sent, so read it into a type with `String` for `&str`, `Vec<T>` for `&[T]` and `T` for `&T`",
     note = "put `#[derive(Pak)]` on it when it's your own type, or `#[pak(as = String)]` on the field when it's somebody else's",
-    note = "one you write by hand needs two impls, `encode_data` goes in `impl Encode` and `decode_data` in `impl Pak`"
+    note = "one you write by hand needs two impls, `encode_data` goes in `impl Encode` and `decode_data` in `impl Pak`",
+    note = "a type from `zeroize`, `uuid`, `jiff` or `arrayvec` needs the feature of pakke with that name"
 )]
 pub trait Pak: Encode {
-    /// Goes through the types in it, in the order of [`wire_shape`](Encode::wire_shape).
     #[doc(hidden)]
     fn parts(_: &mut impl Parts) {}
 
-    /// Writes the fields that an older file doesn't have.
     #[doc(hidden)]
     fn defaults(defaults: &mut Defaults<'_>) -> Result<(), PakError> {
         Self::own_defaults(defaults)
     }
 
     #[doc(hidden)]
-    #[cfg_attr(fast, inline(always))]
-    fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
-        source.stream()?.custom()
+    fn try_field(_: (usize, usize), _: &mut Reader<'_>) -> Result<(), Failed> {
+        Ok(())
     }
 
-    /// Without the length around it when the type is a secret.
+    #[doc(hidden)]
+    #[cfg_attr(fast, inline(always))]
+    fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
+        source.sized()?.custom()
+    }
+
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
     fn get_open<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
         Self::get_from(source)
     }
 
-    /// A struct gets built right where `with` puts it. Handing it back builds it on the stack, and
-    /// copying the last few bytes of it from there waits for the small fields to get written.
+    /// Returning a struct builds it on the stack and copies it from there, `with` puts it right where it goes.
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
     fn get_with<'a, S: Source<'a>, R>(
@@ -284,7 +292,6 @@ pub trait Pak: Encode {
         Ok(values)
     }
 
-    /// The items of a list that isn't in a table.
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
     fn get_plain(
@@ -299,7 +306,6 @@ pub trait Pak: Encode {
         Ok(())
     }
 
-    /// The next `N` of a list in a table.
     #[doc(hidden)]
     fn get_some<const N: usize>(table: &mut read::Table<'_>) -> Result<[Self; N], Failed> {
         array(table.budget, table.budget.in_secret(), || {
@@ -314,7 +320,6 @@ pub trait Pak: Encode {
         None
     }
 
-    /// A list of matrices, when nothing in it is packed.
     #[doc(hidden)]
     fn get_raw<const N: usize, const M: usize>(
         _: &mut Reader<'_>,
@@ -358,50 +363,52 @@ pub trait Pak: Encode {
         Self::get_open(reader)
     }
 
+    /// Use [`Reader::read`] in the order you wrote the values with [`Writer::write`], and read all of them.
+    /// Return `Err(PakError::new("invalid tag"))` to reject a value.
+    ///
+    /// Nested calls to [`decode`](super::decode()) only share the depth and memory limits with `std`.
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError>;
 }
 
-/// Where a handwritten [`Encode::encode_data`] writes its bytes.
+/// Write the parts of your value here in [`Encode::encode_data`].
 pub struct Writer {
     pub(super) bytes: Buffer,
-    /// What was in there before this message, see [`encode_into`](super::encode_into()).
     pub(super) start: usize,
+    /// Where the length of the handwritten type we're in goes. Until it's done, the byte there says how many we left.
+    pub(super) open: usize,
     pub(super) memory: u64,
-    /// The most that tables need at the same time, the reader is done with one before the next.
+    pub(super) items: u64,
     pub(super) tables: usize,
     pub(super) depth: usize,
     pub(super) secret: bool,
-    /// No tables, for a message with something too long for one.
     pub(super) plain: bool,
-    /// No `max_len`. In a message inside another one this is what the outer one gets back.
+    /// In a nested message this holds the outer writer's trust setting until we return.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(super) trusted: bool,
+    pub(super) skips: bool,
+    pub(super) skipped: usize,
+    pub(super) measures: bool,
 }
 
-/// What the message can still use. A decode call in a handwritten type carries on with it.
 pub struct Budget {
     /// More than 32 bits, or a message of 512 MiB couldn't even start on wasm.
     pub left: Cell<u64>,
     pub limit: Cell<u64>,
     pub depth: Cell<usize>,
-    /// Whether that handwritten type is in a secret.
+    pub items: Cell<u64>,
+    pub max_items: Cell<u64>,
     pub secret: Cell<bool>,
-    /// No `max_len`, the message comes from this program.
     pub trusted: Cell<bool>,
-    /// The same for the next message that starts inside this one.
     pub trust_next: Cell<bool>,
-    /// The bytes come out of `decode_from`.
-    pub converted: Cell<bool>,
-    /// Somebody wants to know where the secrets are.
     #[cfg(feature = "zeroize")]
     pub watched: Cell<bool>,
-    /// Those, as addresses.
     #[cfg(feature = "zeroize")]
     pub secrets: ManuallyDrop<Cell<Vec<Range<usize>>>>,
-    /// What went wrong, for a [`Failed`]. A thread local with something to drop is slower to get to.
+    /// Not dropped, because a thread local with something to drop is slower to get to.
     pub error: ManuallyDrop<Cell<Option<PakError>>>,
 }
 
-/// Where a handwritten [`Pak::decode_data`] reads its bytes from.
+/// Read the parts of your value here in [`Pak::decode_data`].
 pub struct Reader<'a> {
     pub(super) rest: &'a [u8],
     pub(super) total: usize,

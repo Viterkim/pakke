@@ -1,6 +1,6 @@
 use super::{
-    ARRAY_BYTES, BLOCK, Columns, GROUP_MEMORY, Group, Kind, LENGTH, Lane, Slots, Unit, Walk,
-    column::Column, table_memory,
+    ARRAY_BYTES, BLOCK, Columns, Group, Kind, LENGTH, Lane, Slots, Unit, Walk, column::Column,
+    misplaced, table_memory,
 };
 use crate::{
     Failed, Fill, Guard, Number, Pak, PakError, Reader, Source, deeper, impls, types::Budget,
@@ -10,26 +10,19 @@ use core::{cell::Cell, mem};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
 
-/// Rows on the way in, 64 at a time.
 pub struct Table<'a> {
     units: Vec<Unit>,
     columns: Vec<Column<'a>>,
-    /// The ones that have rows, an enum has one for every variant.
     groups: Vec<Option<Box<Self>>>,
     texts: Vec<&'a str>,
     streams: Vec<Reader<'a>>,
-    /// The next one in `units`.
     row: usize,
-    /// Rows that aren't in `units` yet.
     left: usize,
-    /// What it charged for itself. The tables in it have their own.
     memory: usize,
     pub budget: &'a Budget,
-    /// For a decode call in a conversion.
     depth: usize,
 }
 
-/// One row, every field takes its slots off the front.
 pub struct Scatter<'t, 'a> {
     units: &'t [Unit],
     groups: &'t mut [Option<Box<Table<'a>>>],
@@ -82,15 +75,20 @@ impl<'a> Table<'a> {
         self.budget.charge(memory)?;
         self.memory = memory;
         self.units.reserve_exact(slots.units);
-        if self.budget.in_secret() {
-            // Growing leaves a copy behind, and there's never more columns than units.
-            self.columns.reserve_exact(slots.units);
-        }
-        self.groups.reserve_exact(slots.groups);
+
         if rows <= BLOCK {
             self.row = 0;
             self.left = 0;
+        } else {
+            // Growing leaves a copy of the secret behind. There's never more columns than units.
+            let columns = if self.budget.in_secret() {
+                slots.units
+            } else {
+                slots.columns.min(slots.units)
+            };
+            self.columns.reserve_exact(columns);
         }
+        self.groups.reserve_exact(slots.groups);
 
         let mut open = Open {
             reader,
@@ -110,7 +108,7 @@ impl<'a> Table<'a> {
         if self.budget.in_secret() {
             self.units.zeroize();
             self.columns.clear();
-            // Also gets the bytes between the fields, what was on the stack ends up in there.
+            // Also gets the padding between the fields, a secret from the stack can end up in there.
             self.columns.spare_capacity_mut().zeroize();
         }
     }
@@ -155,7 +153,7 @@ impl<'a> Table<'a> {
 
     #[inline(never)]
     pub fn read<T: Pak, F: Fill<T>>(&mut self, count: usize, into: &mut F) -> Result<(), Failed> {
-        // Somebody's own Drop shouldn't see the empty ones.
+        // Somebody's own Drop shouldn't run for the empty value a refused row gets.
         let simple = const { F::LIST && T::SLOTS.only_numbers() && !mem::needs_drop::<T>() };
         if simple && T::empty().is_some() {
             return self.read_blocks(count, into);
@@ -195,9 +193,8 @@ impl<'a> Table<'a> {
         Ok(())
     }
 
-    /// `extend` is quicker than a push for every row, but there's no way to stop it. So a row we refuse
-    /// becomes an empty one, and after the block we go back for the error. Without the `move` it loads
-    /// everything again for each row and is slower than the push.
+    /// There's no way to stop `extend`, so a refused row becomes an empty one and we go back for the error
+    /// after the block. Without the `move` it's slower than a push for every row.
     #[inline(never)]
     fn read_blocks<T: Pak>(&mut self, count: usize, into: &mut impl Fill<T>) -> Result<(), Failed> {
         let mut left = count;
@@ -251,6 +248,16 @@ impl<'a> Table<'a> {
         Ok(())
     }
 
+    fn raw_blocks(&mut self, most: usize) -> Option<&'a [u8]> {
+        let rows = most.min(self.left) / BLOCK * BLOCK;
+        let [column] = self.columns.as_mut_slice() else {
+            return None;
+        };
+        let bytes = column.take_raw(rows)?;
+        self.left -= rows;
+        Some(bytes)
+    }
+
     #[inline(never)]
     pub fn read_numbers<N: Number>(
         &mut self,
@@ -261,6 +268,17 @@ impl<'a> Table<'a> {
 
         while left > 0 {
             if self.row == BLOCK {
+                if N::BYTE
+                    && let Some(bytes) = self.raw_blocks(left)
+                {
+                    let lanes = bytes
+                        .iter()
+                        .map(|&byte| <N::Lane as Lane>::narrow(byte.into()));
+                    let values = lanes.map(|lane| N::of_lane(lane).unwrap_or(N::ZERO));
+                    self.budget.check(into.add_all(values))?;
+                    left -= bytes.len();
+                    continue;
+                }
                 self.budget.check(self.refill())?;
             }
 
@@ -277,7 +295,6 @@ impl<'a> Table<'a> {
         Ok(())
     }
 
-    /// The next `N` rows.
     #[cfg_attr(fast, inline(always))]
     fn array<T: Pak, const N: usize>(&mut self) -> Result<[T; N], Failed> {
         impls::array(self.budget, self.budget.in_secret(), || {
@@ -285,7 +302,6 @@ impl<'a> Table<'a> {
         })
     }
 
-    /// The next `N` rows when they're a number.
     pub fn some_numbers<T: Number, const N: usize>(&mut self) -> Result<[T; N], Failed> {
         let mut values = [T::ZERO; N];
         let mut left = values.as_mut_slice();
@@ -308,7 +324,6 @@ impl<'a> Table<'a> {
         Ok(values)
     }
 
-    /// Lists of arrays keep everything in one column under the rows that count them.
     pub fn read_flat<T: Pak, const N: usize>(
         &mut self,
         count: usize,
@@ -326,33 +341,22 @@ impl<'a> Table<'a> {
         Ok(())
     }
 
-    /// Handwritten types can read less than they wrote. When they didn't, the memory is free again.
     #[inline(never)]
-    pub fn close(&mut self) -> Result<(), PakError> {
-        for stream in &self.streams {
-            stream.end()?;
-        }
+    pub fn close(&mut self) {
         for group in self.groups.iter_mut().flatten() {
-            group.close()?;
+            group.close();
         }
-
         self.budget.refund(mem::take(&mut self.memory));
-        Ok(())
     }
 }
 impl Drop for Table<'_> {
     fn drop(&mut self) {
         #[cfg(feature = "zeroize")]
         self.wipe();
-        // It failed or panicked when there's still some here. A handwritten type can try again then,
-        // and so can the ones inside it, so half of it stays to pay for the time that took.
+        // There's only some left here when the read failed or panicked. A handwritten type can try again
+        // after that, so half of it stays charged for the time it took.
         self.budget.refund(self.memory / 2);
     }
-}
-
-#[cold]
-fn misplaced() -> PakError {
-    PakError::invalid("the type doesn't match its columns", None)
 }
 
 impl<'t, 'a> Scatter<'t, 'a> {
@@ -369,19 +373,24 @@ impl<'t, 'a> Scatter<'t, 'a> {
 
     #[cfg_attr(fast, inline(always))]
     fn group(&mut self) -> Result<&'t mut Table<'a>, Failed> {
-        match self.skip_group() {
-            Some(group) => Ok(group),
-            None => Err(self.budget.fail(misplaced())),
-        }
+        self.take_group()
+            .ok_or_else(|| self.budget.fail(misplaced()))
     }
 
     #[cfg_attr(fast, inline(always))]
-    fn skip_group(&mut self) -> Option<&'t mut Table<'a>> {
+    fn take_group(&mut self) -> Option<&'t mut Table<'a>> {
         let groups = mem::take(&mut self.groups);
         let (group, rest) = groups.split_first_mut()?;
 
         self.groups = rest;
         group.as_deref_mut()
+    }
+
+    #[cfg_attr(fast, inline(always))]
+    fn length(&mut self, max: usize, unit: &'static str) -> Result<usize, Failed> {
+        let length = self.lane::<u32>()? as usize;
+        self.check(self.budget.within(length, max, unit))?;
+        Ok(length)
     }
 }
 impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
@@ -392,15 +401,16 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
         self.budget
     }
 
-    #[cfg_attr(fast, inline(always))]
-    fn stream(&mut self) -> Result<&mut Reader<'a>, Failed> {
+    #[inline]
+    fn sized(&mut self) -> Result<Reader<'a>, Failed> {
+        let length = self.lane::<u32>()? as usize;
         let streams = mem::take(&mut self.streams);
         let (reader, rest) = streams
             .split_first_mut()
             .ok_or_else(|| self.budget.fail(misplaced()))?;
 
         self.streams = rest;
-        Ok(reader)
+        self.budget.check(reader.next(length))
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -467,8 +477,7 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
 
     #[cfg_attr(fast, inline(always))]
     fn text(&mut self, max: usize) -> Result<&'a str, Failed> {
-        let length = self.lane::<u32>()? as usize;
-        self.check(self.budget.within(length, max, "bytes"))?;
+        let length = self.length(max, "bytes")?;
 
         let texts = mem::take(&mut self.texts);
         let (text, rest) = texts
@@ -476,7 +485,7 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
             .ok_or_else(|| self.budget.fail(misplaced()))?;
         self.texts = rest;
 
-        // All of the text got checked in one go, so what's left is lengths that cut a letter in half.
+        // All of the text got checked in one go, so a length can still cut a letter in half.
         let Some((mine, later)) = text.split_at_checked(length) else {
             return Err(self.fail(PakError::invalid(
                 "a text this long ends in the middle of a letter",
@@ -494,11 +503,9 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
         _: usize,
         wipe: fn(&mut Vec<T>, bool),
     ) -> Result<Vec<T>, Failed> {
-        let count = self.lane::<u32>()? as usize;
-        self.check(self.budget.within(count, max, "values"))?;
-
+        let count = self.length(max, "values")?;
         if count == 0 {
-            self.skip_group();
+            self.take_group();
             return Ok(Vec::new());
         }
 
@@ -519,11 +526,9 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
         max: usize,
         _: usize,
     ) -> Result<usize, Failed> {
-        let count = self.lane::<u32>()? as usize;
-        self.check(self.budget.within(count, max, "values"))?;
-
+        let count = self.length(max, "values")?;
         if count == 0 {
-            self.skip_group();
+            self.take_group();
             return Ok(0);
         }
 
@@ -599,7 +604,6 @@ struct Open<'r, 'a> {
     error: Option<PakError>,
 }
 impl<'a> Open<'_, 'a> {
-    /// Up to 64 rows are read right here, more than that wait for their turn.
     fn column(&mut self, kind: Kind) -> Result<(), PakError> {
         let unit = self.table.units.len();
         self.table.units.resize(unit + kind.units(), [0; 8]);
@@ -614,7 +618,6 @@ impl<'a> Open<'_, 'a> {
         Ok(())
     }
 
-    /// How many items or bytes the rows have together.
     fn lengths(&mut self) -> Result<usize, PakError> {
         self.column(LENGTH)?;
         if let Some(column) = self.table.columns.last() {
@@ -627,7 +630,6 @@ impl<'a> Open<'_, 'a> {
         super::length(sum)
     }
 
-    /// How many rows have each tag.
     fn tags(&self, kind: Kind, counts: &mut [usize]) -> Result<(), PakError> {
         if let Some(column) = self.table.columns.last() {
             return column.count(self.rows, counts);
@@ -647,10 +649,7 @@ impl<'a> Open<'_, 'a> {
     }
 
     fn child(&mut self, group: Group, rows: usize) -> Result<(), PakError> {
-        let memory = group.item.saturating_mul(rows);
-        self.reader
-            .budget
-            .charge(memory.saturating_add(GROUP_MEMORY))?;
+        self.reader.budget.charge(group.memory(rows))?;
         if rows == 0 {
             self.table.groups.push(None);
             return Ok(());
@@ -701,7 +700,8 @@ impl Walk for Open<'_, '_> {
 
     fn stream(&mut self) {
         self.step(|open| {
-            let bytes = open.reader.slice()?;
+            let length = open.lengths()?;
+            let bytes = open.reader.take(length)?;
             let stream = open.reader.inside(bytes, open.table.depth);
 
             open.table.streams.push(stream);
@@ -738,6 +738,9 @@ impl Walk for Open<'_, '_> {
     fn list(&mut self, items: Group) {
         self.step(|open| {
             let count = open.lengths()?;
+            if items.counts {
+                open.table.budget.count_items(count)?;
+            }
             open.child(items, count)
         });
     }

@@ -6,13 +6,13 @@ exclude = ["extras"]
 [workspace.package]
 license = "MIT-0"
 repository = "https://github.com/Viterkim/pakke"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 rust-version = "1.95"
 publish = true
 
 [workspace.dependencies]
-pakke-macros = { version = "=0.0.2", path = "pakke-macros" }
+pakke-macros = { version = "=0.0.3", path = "pakke-macros" }
 er = { version = "0.14", default-features = false, features = ["macros", "src_locations"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1.0"
@@ -22,7 +22,8 @@ bytemuck = { version = "1.25", default-features = false, features = ["extern_cra
 arrayvec = { version = "0.7", default-features = false }
 uuid = { version = "1", default-features = false }
 jiff = { version = "1", default-features = false }
-zeroize = { version = "1.9", features = ["derive"] }
+# Before this one a Zeroizing prints what's in it.
+zeroize = { version = "1.9.1", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

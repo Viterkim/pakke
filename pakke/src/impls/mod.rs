@@ -1,4 +1,3 @@
-/// For a type that says what it is in `put` and `get`, its own bytes are nothing special.
 macro_rules! through {
     (encode) => {
         const HANDWRITTEN: bool = false;
@@ -13,6 +12,15 @@ macro_rules! through {
         fn decode_data(reader: &mut $crate::Reader<'_>) -> Result<Self, $crate::PakError> {
             Self::get_from(reader).map_err(|failed| reader.why(failed))
         }
+    };
+}
+
+macro_rules! together {
+    ($bytes:ty) => {
+        $bytes
+    };
+    ($bytes:ty, $($more:ty),+) => {
+        <$bytes as $crate::SentBytes>::And<together!($($more),+)>
     };
 }
 

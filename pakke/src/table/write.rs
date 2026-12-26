@@ -1,5 +1,5 @@
 use super::{
-    ARRAY_BYTES, BLOCK, Columns, GROUP_MEMORY, Group, Kind, LENGTH, Lane, Slots, Unit, Walk,
+    ARRAY_BYTES, BLOCK, Columns, Group, Kind, LENGTH, Lane, Slots, Unit, Walk, misplaced,
     plan::{Blocks, write_numbers},
     table_memory,
 };
@@ -7,25 +7,30 @@ use crate::{Encode, Entry, Number, PakError, Sink, Writer, deeper, encode::forei
 use alloc::vec::Vec;
 use core::mem;
 
-/// Rows on the way out, 64 at a time with each column on its own.
+const UNIT: usize = size_of::<Unit>();
+
+enum Text {
+    Bytes(Vec<u8>),
+    Length(usize),
+}
+
 #[derive(Default)]
 pub struct Table {
     pub units: Vec<Unit>,
     pub rows: usize,
-    /// What the rows need on top of their size.
     pub memory: u64,
     pub groups: Vec<Self>,
-    pub texts: Vec<Vec<u8>>,
+    texts: Vec<Text>,
     pub streams: Vec<Writer>,
-    /// `explain` asks where the secrets are.
     pub places: bool,
+    pub measures: bool,
+    pub skips: bool,
 }
 
-/// Where one row goes. Every field takes its slots off the front, so the next one finds its own.
 pub struct Gather<'a> {
     units: &'a mut [Unit],
     groups: &'a mut [Table],
-    texts: &'a mut [Vec<u8>],
+    texts: &'a mut [Text],
     streams: &'a mut [Writer],
     variants: &'a mut [Table],
     memory: &'a mut u64,
@@ -33,8 +38,6 @@ pub struct Gather<'a> {
     depth: usize,
 }
 
-/// Up to 64 rows with only numbers in them. Every field takes its units off the front and fills
-/// them for all of the rows.
 pub struct Block<'a> {
     units: &'a mut [Unit],
     memory: &'a mut u64,
@@ -53,25 +56,34 @@ impl Table {
     #[inline(never)]
     fn grow(&mut self, slots: Slots, depth: usize) {
         self.units.resize(self.units.len() + slots.units, [0; 8]);
-
-        if self.rows == 0 {
-            let places = self.places;
-            self.groups.resize_with(slots.groups, || Self {
-                places,
-                ..Self::default()
-            });
-            self.texts
-                .resize_with(slots.texts, || Vec::with_capacity(128));
-            self.streams.resize_with(slots.streams, || {
-                #[allow(unused_mut)]
-                let mut stream = Writer::inside(depth);
-                #[cfg(feature = "zeroize")]
-                {
-                    stream.bytes.places = places.then(Default::default);
-                }
-                stream
-            });
+        if self.rows != 0 {
+            return;
         }
+
+        let (places, measures, skips) = (self.places, self.measures, self.skips);
+        self.groups.resize_with(slots.groups, || Self {
+            places,
+            measures,
+            skips,
+            ..Self::default()
+        });
+        self.texts.resize_with(slots.texts, || {
+            if skips {
+                Text::Length(0)
+            } else {
+                Text::Bytes(Vec::with_capacity(128))
+            }
+        });
+        self.streams.resize_with(slots.streams, || {
+            let mut stream = Writer::inside(depth);
+            stream.measures = measures;
+            stream.skips = skips;
+            #[cfg(feature = "zeroize")]
+            {
+                stream.bytes.places = places.then(Default::default);
+            }
+            stream
+        });
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -132,8 +144,7 @@ impl Table {
         Ok(())
     }
 
-    /// The same for an empty table and one field at a time, when they're all numbers. That's a lot
-    /// quicker, but not with text in there and not for the two or three in a list that's in a row.
+    /// Only for an empty table and a type that's all numbers, it doesn't fill up a half full block.
     #[inline(never)]
     pub fn extend_blocks<T: Encode>(&mut self, values: &[T], depth: usize) -> Result<(), PakError> {
         for values in values.chunks(BLOCK) {
@@ -156,6 +167,22 @@ impl Table {
     pub fn extend_numbers<N: Number>(&mut self, values: &[N]) {
         let mut values = values;
 
+        if values.len() >= BLOCK
+            && self.rows.is_multiple_of(BLOCK)
+            && let Some(lanes) = N::lanes(values)
+        {
+            let (units, _) = bytemuck::cast_slice::<N::Lane, u8>(lanes).as_chunks::<UNIT>();
+            let full = values.len() / BLOCK * BLOCK;
+            self.units.extend(
+                units
+                    .iter()
+                    .take(full * size_of::<N::Lane>() / UNIT)
+                    .map(|unit| bytemuck::pod_read_unaligned::<Unit>(unit)),
+            );
+            self.rows += full;
+            values = &values[full..];
+        }
+
         while !values.is_empty() {
             let row = self.rows % BLOCK;
             if row == 0 {
@@ -174,23 +201,27 @@ impl Table {
         }
     }
 
-    /// Ready for the next rows of a long list, with the memory it already has.
     #[inline(never)]
     pub fn clear(&mut self) {
         self.units.clear();
         self.rows = 0;
         self.memory = 0;
         self.groups.iter_mut().for_each(Self::clear);
-        self.texts.iter_mut().for_each(Vec::clear);
+        for text in &mut self.texts {
+            match text {
+                Text::Bytes(bytes) => bytes.clear(),
+                Text::Length(length) => *length = 0,
+            }
+        }
         self.streams.clear();
     }
 
-    /// Lists of arrays keep everything in one column, the rows here only count them.
     pub fn flat(&mut self, rows: usize) -> &mut Self {
         self.rows += rows;
         if self.groups.is_empty() {
             self.groups.push(Self {
                 places: self.places,
+                skips: self.skips,
                 ..Self::default()
             });
         }
@@ -206,7 +237,6 @@ impl<'a> Block<'a> {
         mine
     }
 
-    /// One field of all the rows, `put` writes it for one of them.
     #[cfg_attr(fast, inline(always))]
     pub fn each<R>(
         &mut self,
@@ -273,22 +303,21 @@ impl<'a> Gather<'a> {
     }
 }
 
-// The slots come from the same type as the fields, so nobody gets here.
-#[cold]
-fn misplaced() -> PakError {
-    PakError::invalid("the type doesn't match its columns", None)
-}
-
 impl<'a> Sink for Gather<'a> {
     type Outer = Self;
 
-    #[cfg_attr(fast, inline(always))]
-    fn stream(&mut self) -> Result<&mut Writer, PakError> {
+    #[inline]
+    fn sized(
+        &mut self,
+        put: impl FnOnce(&mut Writer) -> Result<(), PakError>,
+    ) -> Result<(), PakError> {
         let streams = mem::take(&mut self.streams);
         let (writer, rest) = streams.split_first_mut().ok_or_else(misplaced)?;
-
         self.streams = rest;
-        Ok(writer)
+
+        let start = writer.position();
+        put(writer)?;
+        self.length(writer.position() - start)
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -355,7 +384,10 @@ impl<'a> Sink for Gather<'a> {
         let texts = mem::take(&mut self.texts);
         let (mine, rest) = texts.split_first_mut().ok_or_else(misplaced)?;
         self.texts = rest;
-        push_text(mine, text.as_bytes());
+        match mine {
+            Text::Bytes(bytes) => push_text(bytes, text.as_bytes()),
+            Text::Length(length) => *length += text.len(),
+        }
         Ok(())
     }
 
@@ -435,7 +467,7 @@ impl<'a> Sink for Gather<'a> {
     }
 }
 
-/// Most of them are a word or a name, calling memcpy for each took longer than copying them.
+/// Calling memcpy for every short text took longer than copying it.
 #[cfg_attr(fast, inline(always))]
 fn push_text(into: &mut Vec<u8>, text: &[u8]) {
     let length = text.len();
@@ -443,7 +475,6 @@ fn push_text(into: &mut Vec<u8>, text: &[u8]) {
         return into.extend_from_slice(text);
     }
 
-    // The first and the last few, for most lengths some are in both.
     let ends = if let (Some(first), Some(last)) = (text.first_chunk(), text.last_chunk()) {
         let last = u128::from(u64::from_le_bytes(*last));
         u128::from(u64::from_le_bytes(*first)) | last << (8 * (length - 8))
@@ -462,8 +493,6 @@ fn push_text(into: &mut Vec<u8>, text: &[u8]) {
     into.truncate(end);
 }
 
-/// Writes all the columns of a table, the number of rows is up to whoever wrote the rest. You get
-/// what it needs on the other end while it's read.
 #[inline(never)]
 pub fn finish(table: &mut Table, columns: Columns, writer: &mut Writer) -> Result<usize, PakError> {
     if table.rows == 0 {
@@ -485,7 +514,6 @@ pub fn finish(table: &mut Table, columns: Columns, writer: &mut Writer) -> Resul
     };
     columns(&mut finish);
 
-    // Whatever the rows put in there has to be out, or it's gone.
     let done = finish.unit == stride
         && finish.group == finish.table.groups.len()
         && finish.text == finish.table.texts.len()
@@ -517,7 +545,7 @@ impl Finish<'_> {
             stride: self.stride * lanes,
             count: self.table.rows,
         };
-        write_numbers(&blocks, kind, &mut self.writer.bytes);
+        write_numbers(&blocks, kind, self.writer);
     }
 
     fn child(&mut self, group: Group) {
@@ -526,8 +554,7 @@ impl Finish<'_> {
             return;
         };
 
-        let memory = group.item.saturating_mul(table.rows);
-        self.writer.charge(memory.saturating_add(GROUP_MEMORY));
+        self.writer.charge(group.memory(table.rows));
         match finish(table, group.columns, self.writer) {
             Ok(memory) => self.memory = self.memory.saturating_add(memory),
             Err(error) => {
@@ -555,13 +582,19 @@ impl Walk for Finish<'_> {
 
     fn text(&mut self) {
         self.number(LENGTH);
-        if let Some(text) = self.table.texts.get(self.text) {
-            self.writer.bytes.extend_from_slice(text);
+        match self.table.texts.get(self.text) {
+            Some(Text::Bytes(bytes)) => {
+                self.writer.reserve(bytes.len());
+                self.writer.bytes.extend_from_slice(bytes);
+            }
+            Some(Text::Length(length)) => self.writer.skipped += length,
+            None => (),
         }
         self.text += 1;
     }
 
     fn stream(&mut self) {
+        self.number(LENGTH);
         if let Some(stream) = self.table.streams.get_mut(self.stream) {
             #[cfg(feature = "zeroize")]
             if stream.bytes.is_secret() {
@@ -570,9 +603,15 @@ impl Walk for Finish<'_> {
 
             self.memory = self.memory.saturating_add(stream.tables);
             self.writer.memory = self.writer.memory.saturating_add(stream.memory);
-            self.writer.slice(&stream.bytes);
-            #[cfg(feature = "zeroize")]
-            self.writer.bytes.place_all(&stream.bytes);
+            self.writer.items += stream.items;
+            if self.writer.skips {
+                self.writer.skipped += stream.position();
+            } else {
+                self.writer.reserve(stream.bytes.len());
+                self.writer.bytes.extend_from_slice(&stream.bytes);
+                #[cfg(feature = "zeroize")]
+                self.writer.bytes.place_all(&stream.bytes);
+            }
         }
         self.stream += 1;
     }
@@ -586,6 +625,11 @@ impl Walk for Finish<'_> {
 
     fn list(&mut self, items: Group) {
         self.number(LENGTH);
+        if let Some(table) = self.table.groups.get(self.group)
+            && items.counts
+        {
+            self.writer.items += table.rows as u64;
+        }
         self.child(items);
     }
 

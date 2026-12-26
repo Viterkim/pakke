@@ -15,7 +15,6 @@ pub fn pakke(overridden: Option<Path>) -> syn::Result<TokenStream> {
         Err(error) => return Err(syn::Error::new(Span::call_site(), error)),
     };
 
-    // aktor reexports us, so an app with just aktor can derive too.
     match crate_name("aktor") {
         Ok(FoundCrate::Itself) => Ok(quote!(::aktor::pakke)),
         Ok(FoundCrate::Name(name)) => {

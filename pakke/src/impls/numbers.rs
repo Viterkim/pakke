@@ -1,6 +1,6 @@
 use crate::{
-    Encode, Failed, Fill, Guard, Kind, Number, Pak, PakError, Reader, Shape, Sink, Slots, Source,
-    Walk, Writer, slot,
+    Encode, Failed, Fill, Guard, Kind, Most, Number, Pak, PakError, Reader, Shape, Sink, Slots,
+    Source, Walk, Writer, slot,
     table::{BLOCK, What, byte_columns, read, write},
 };
 use alloc::vec::Vec;
@@ -31,6 +31,7 @@ macro_rules! leaf {
 macro_rules! number {
     (encode size $size:expr) => {
         const INLINE: usize = $size;
+        const MOST: Most = Most::number(Self::KIND.longest());
         const SLOTS: Slots = Slots::number(Self::KIND);
         const CHUNK: usize = usize::MAX;
         const MIN_ROWS: usize = 128 / Self::KIND.units();
@@ -205,7 +206,7 @@ macro_rules! same_memory {
     () => {
         #[inline]
         fn lanes(values: &[Self]) -> Option<&[Self::Lane]> {
-            // A cast is fine with two usize as one u64 on 32 bit.
+            // On 32 bit the cast would be fine with two usize as one u64.
             if size_of::<Self>() != size_of::<Self::Lane>() {
                 return None;
             }
@@ -235,7 +236,7 @@ macro_rules! same_bytes {
     };
 }
 
-// Kept out of line so LLVM lowers this to memcpy, inlining it was about 20% slower on misaligned slices.
+// Inlined it's no memcpy anymore, that was about 20% slower on misaligned slices.
 #[inline(never)]
 fn copied<F, T>(from: &[F], value: impl Fn(&F) -> T) -> Option<Vec<T>> {
     let mut values = Vec::new();
@@ -248,6 +249,8 @@ fn copied<F, T>(from: &[F], value: impl Fn(&F) -> T) -> Option<Vec<T>> {
 macro_rules! integers {
     ($($ty:ident as $lane:ident: $kind:ident $write:ident),* $(,)?) => { $(
         impl Encode for $ty {
+            type Bytes = Vec<u8>;
+
             leaf!("{}", stringify!($ty));
             number!(encode size size_of::<$lane>());
             number!(encode arrays);
@@ -300,10 +303,11 @@ integers!(
     i64 as u64: signed signed,
 );
 
-// These are 64 bits in a message, whatever they are here.
 macro_rules! word {
     ($($ty:ident as $wire:ident: $kind:ident),*) => { $(
         impl Encode for $ty {
+            type Bytes = Vec<u8>;
+
             leaf!("{}", stringify!($ty));
             number!(encode size 8);
             number!(encode arrays);
@@ -355,7 +359,6 @@ macro_rules! byte {
         type Lane = u8;
 
         const KIND: Kind = Kind::$kind(1);
-        // Pictures and files should stay a plain copy, a list of levels doesn't have to.
         const LIST: Kind = Kind {
             worth: 4,
             ..Self::KIND
@@ -376,7 +379,7 @@ macro_rules! byte {
 
         #[cfg_attr(fast, inline(always))]
         fn write(self, writer: &mut Writer) {
-            writer.bytes.push(self as u8);
+            writer.byte(self as u8);
         }
 
         #[cfg_attr(fast, inline(always))]
@@ -385,7 +388,7 @@ macro_rules! byte {
         }
 
         fn write_all(values: &[Self], writer: &mut Writer) {
-            writer.bytes.extend_from_slice(bytemuck::cast_slice(values));
+            writer.fixed(bytemuck::cast_slice(values));
         }
 
         fn read_all(reader: &mut Reader<'_>, values: &mut [Self]) -> Result<(), Failed> {
@@ -405,6 +408,8 @@ macro_rules! byte {
 }
 
 impl Encode for u8 {
+    type Bytes = Vec<u8>;
+
     leaf!("u8");
     number!(encode size 1);
     number!(encode flat);
@@ -433,6 +438,8 @@ impl Number for u8 {
 }
 
 impl Encode for i8 {
+    type Bytes = Vec<u8>;
+
     leaf!("i8");
     number!(encode size 1);
     number!(encode arrays);
@@ -450,6 +457,8 @@ impl Number for i8 {
 macro_rules! floats {
     ($($ty:ident as $lane:ident),*) => { $(
         impl Encode for $ty {
+            type Bytes = Vec<u8>;
+
             leaf!("{}", stringify!($ty));
             number!(encode size size_of::<$lane>());
             number!(encode arrays);
@@ -481,7 +490,7 @@ macro_rules! floats {
 
             #[cfg_attr(fast, inline(always))]
             fn write(self, writer: &mut Writer) {
-                writer.bytes.extend_from_slice(&self.to_le_bytes());
+                writer.fixed(&self.to_le_bytes());
             }
 
             #[cfg_attr(fast, inline(always))]
@@ -493,7 +502,7 @@ macro_rules! floats {
             #[inline]
             fn write_all(values: &[Self], writer: &mut Writer) {
                 if cfg!(target_endian = "little") {
-                    writer.bytes.extend_from_slice(bytemuck::cast_slice(values));
+                    writer.fixed(bytemuck::cast_slice(values));
                 } else {
                     values.iter().for_each(|value| value.write(writer));
                 }
@@ -513,6 +522,8 @@ macro_rules! floats {
 floats!(f32 as u32, f64 as u64);
 
 impl Encode for char {
+    type Bytes = Vec<u8>;
+
     leaf!("char");
     number!(encode size 4);
     number!(encode arrays);
@@ -557,6 +568,8 @@ impl Number for char {
 }
 
 impl Encode for bool {
+    type Bytes = Vec<u8>;
+
     leaf!("bool");
     number!(encode size 1);
     number!(encode arrays);
@@ -587,13 +600,13 @@ impl Number for bool {
     same_memory!();
 
     fn of_bits(bytes: &[u8]) -> Option<Vec<Self>> {
-        let values = copied(bytes, |&byte| BOOLS[usize::from(byte)])?;
+        let values = copied(bytes, |&byte| BOOLS.0[usize::from(byte)])?;
         Some(values.into_flattened())
     }
 
     #[cfg_attr(fast, inline(always))]
     fn write(self, writer: &mut Writer) {
-        writer.bytes.push(self.into());
+        writer.byte(self.into());
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -605,8 +618,12 @@ impl Number for bool {
         }
     }
 
-    // More than one of them only take a bit each.
     fn write_all(values: &[Self], writer: &mut Writer) {
+        if writer.skips {
+            writer.skipped += values.len().div_ceil(8);
+            return;
+        }
+
         for values in values.chunks(8) {
             let bits = values.iter().rev();
             let byte = bits.fold(0, |byte, &value| byte << 1 | u8::from(value));
@@ -632,20 +649,25 @@ impl Number for bool {
     }
 }
 
-/// The eight bools in a byte.
-static BOOLS: [[bool; 8]; 256] = {
+// A lookup that straddles two pages takes several times as long.
+#[repr(align(8))]
+struct Bools([[bool; 8]; 256]);
+
+static BOOLS: Bools = {
     let mut table = [[false; 8]; 256];
     let mut index = 0;
     while index < 256 * 8 {
         table[index / 8][index % 8] = (index / 8) >> (index % 8) & 1 == 1;
         index += 1;
     }
-    table
+    Bools(table)
 };
 
 macro_rules! nonzero {
     ($($ty:ident),*) => { $(
         impl Encode for core::num::NonZero<$ty> {
+            type Bytes = Vec<u8>;
+
             leaf!("NonZero<{}>", stringify!($ty));
             number!(encode size <$ty>::INLINE);
         }
@@ -695,13 +717,19 @@ fn zero() -> PakError {
     PakError::invalid("a NonZero can't be 0", Some(0))
 }
 
-// Two columns, zigzag first so the high half of small negative ones is 0 too.
+// Zigzag before the split, so the high half of a small negative number is 0 too.
 macro_rules! wide {
     ($($ty:ident: $write:ident, |$value:ident| $unsigned:expr, |$bits:ident| $back:expr);*) => { $(
         impl Encode for $ty {
+            type Bytes = Vec<u8>;
+
             leaf!("{}", stringify!($ty));
 
             const INLINE: usize = 16;
+            const MOST: Most = Most {
+                columns: 2,
+                ..Most::number(19)
+            };
             const SLOTS: Slots = u64::SLOTS.times(2);
 
             fn columns(walk: &mut dyn Walk) {
@@ -728,9 +756,12 @@ macro_rules! wide {
             through!(decode);
         }
         impl Encode for core::num::NonZero<$ty> {
+            type Bytes = Vec<u8>;
+
             leaf!("NonZero<{}>", stringify!($ty));
 
             const INLINE: usize = 16;
+            const MOST: Most = <$ty>::MOST;
             const SLOTS: Slots = <$ty>::SLOTS;
 
             fn columns(walk: &mut dyn Walk) {
@@ -764,9 +795,12 @@ wide!(
 macro_rules! octets {
     ($ty:ty, $len:literal, |$value:ident| $octets:expr, $build:expr) => {
         impl Encode for $ty {
+            type Bytes = Vec<u8>;
+
             leaf!("{}", stringify!($ty));
 
             const INLINE: usize = $len;
+            const MOST: Most = u8::MOST.array($len);
             const SLOTS: Slots = Slots::bytes($len);
 
             fn columns(walk: &mut dyn Walk) {
@@ -797,9 +831,12 @@ octets!(Ipv6Addr, 16, |ip| &ip.octets(), Self::from);
 octets!(Uuid, 16, |uuid| uuid.as_bytes(), Self::from_bytes);
 
 impl Encode for IpAddr {
+    type Bytes = Vec<u8>;
+
     leaf!("IpAddr");
 
     const INLINE: usize = size_of::<Self>();
+    const MOST: Most = Most::variants(&[Ipv4Addr::MOST, Ipv6Addr::MOST]);
     const SLOTS: Slots = Slots::variants(2, 2);
 
     fn columns(walk: &mut dyn Walk) {

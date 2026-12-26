@@ -1,8 +1,8 @@
 #[cfg(feature = "zeroize")]
 pub use super::buffer::Buffer;
 use super::{
-    CALL_MEMORY, Encode, Entry, FREE_MEMORY, MEMORY_PER_BYTE, Number, PADDING, PakError, PakReason,
-    Sink, Slots, Writer, deeper, levels, own_levels, slot,
+    CALL_MEMORY, Encode, Entry, FREE_MEMORY, ITEMS, MEMORY_PER_BYTE, Number, PADDING, PakError,
+    PakReason, SentBytes, Sink, Slots, WHOLE, Writer, allowed, deeper, levels, own_levels, slot,
     table::{
         self, Columns, TABLE_MEMORY,
         plan::{Blocks, write_numbers},
@@ -17,22 +17,59 @@ use core::{any::type_name, mem};
 #[cfg(not(feature = "zeroize"))]
 pub type Buffer = Vec<u8>;
 
-/// Turns a value into bytes. A slice gives the same bytes as a `Vec`, a `str` the same as a `String` and a reference the same as what it points at.
+/// Encodes one message. Use [`encode_into`](crate::encode_into()) if you already have a buffer.
+///
+/// With a `#[pak(secret)]` in the type you get a `PakSecretBytes`. It reads as a `&[u8]` just like a `Vec` does and
+/// wipes itself when you drop it.
+///
+/// You can send a reference anywhere you'd send the value, like `"Katten"` for a `String` and `&players[10..20]` for a
+/// `Vec<Player>`. An array has no length in front, so for a `Vec<u8>` send `&numbers[..]`.
+#[inline]
 #[track_caller]
-pub fn encode<T: Message + ?Sized>(value: &T) -> Result<Vec<u8>, (PakError, String)> {
-    let (bytes, _) = encode_new(value, false)?;
-    Ok(bytes)
+pub fn encode<T: Message + ?Sized>(value: &T) -> Result<T::Sent, (PakError, String)> {
+    match encode_sent(value) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => Err(error.reported("encode", type_name::<T>())),
+    }
 }
 
-/// The same as [`encode`], but it goes after what's in `bytes` already. When it fails they're like they were before.
+#[inline]
+pub fn encode_sent<T: Message + ?Sized>(value: &T) -> Result<T::Sent, PakError> {
+    let mut writer = Writer::new(Buffer::with_capacity(value.first_capacity()), 0);
+    encode_or_undo(value, &mut writer)?;
+
+    #[cfg(feature = "zeroize")]
+    let (has_secret, bytes) = (writer.has_own_secret(), writer.bytes.into_vec());
+    #[cfg(not(feature = "zeroize"))]
+    let (has_secret, bytes) = (false, writer.bytes);
+    if !T::Sent::SECRET && has_secret {
+        return Err(unsaid(bytes));
+    }
+    Ok(T::Sent::from_vec(bytes))
+}
+
+#[cold]
+fn unsaid(_bytes: Vec<u8>) -> PakError {
+    #[cfg(feature = "zeroize")]
+    drop(crate::PakSecretBytes::from(_bytes));
+
+    let msg = "something in here writes a secret and its type says that the bytes are a plain `Vec<u8>`. Put `type Bytes = PakSecretBytes` in the handwritten `impl Encode`";
+    PakReason::UnsaidSecret { msg }.into()
+}
+
+/// Appends a message to `bytes`. On error you keep what you had before the call.
 ///
-/// With room for the message and 100 bytes more it doesn't allocate, only a long list of structs needs a few buffers for its columns. So clear the same `Vec` and use it again for something you send all the time.
+/// Call `bytes.clear()` between messages to reuse the allocation. With a secret in the type `bytes` is a
+/// `PakSecretBytes`.
+///
+/// Packing can take a little more room than ends up in the message, so leave about 100 bytes of spare capacity when the
+/// buffer shouldn't grow. Long lists of structs also need temporary buffers.
 #[track_caller]
 pub fn encode_into<T: Message + ?Sized>(
-    bytes: &mut Vec<u8>,
+    bytes: &mut T::Sent,
     value: &T,
 ) -> Result<(), (PakError, String)> {
-    // One that's here already is probably big enough, so it only grows when it has to.
+    let bytes = bytes.as_vec();
     let start = bytes.len();
     let buffer = match bytes.capacity() {
         0 => Vec::with_capacity(value.first_capacity()),
@@ -44,20 +81,46 @@ pub fn encode_into<T: Message + ?Sized>(
     };
 
     match encode_or_undo(value, &mut lent.writer) {
+        #[cfg(feature = "zeroize")]
+        Ok(()) if !T::Sent::SECRET && lent.writer.has_own_secret() => {
+            lent.writer.undo();
+            Err(unsaid(Vec::new()).reported("encode", type_name::<T>()))
+        }
         Ok(()) => Ok(()),
         Err(error) => Err(error.reported("encode", type_name::<T>())),
     }
 }
 
-/// Also says if there's a secret in there.
-#[inline]
+/// How long the message is, to see if it fits before you send it. Checks the same limits as [`encode`].
 #[track_caller]
-pub fn encode_new<T: Message + ?Sized>(
+pub fn encoded_len<T: Message + ?Sized>(value: &T) -> Result<usize, (PakError, String)> {
+    let measured = apart(|| {
+        let mut writer = Writer::new(Buffer::default(), 0);
+        writer.skips = true;
+        encode_or_undo(value, &mut writer)?;
+        #[cfg(feature = "zeroize")]
+        if !T::Sent::SECRET && writer.has_own_secret() {
+            return Err(unsaid(Vec::new()));
+        }
+        Ok(writer.position())
+    });
+    match measured {
+        Ok(length) => Ok(length),
+        Err(error) => {
+            let error: PakError = error;
+            Err(error.reported("encoded_len", type_name::<T>()))
+        }
+    }
+}
+
+/// The bool says if there's a secret, and a message written inside a secret counts too.
+#[cfg(feature = "std")]
+#[track_caller]
+pub fn encode_trusted<T: Message + ?Sized>(
     value: &T,
-    trusted: bool,
 ) -> Result<(Vec<u8>, bool), (PakError, String)> {
     let mut writer = Writer::new(Buffer::with_capacity(value.first_capacity()), 0);
-    writer.trusted = trusted;
+    writer.trusted = true;
     if let Err(error) = encode_or_undo(value, &mut writer) {
         return Err(error.reported("encode", type_name::<T>()));
     }
@@ -69,15 +132,13 @@ pub fn encode_new<T: Message + ?Sized>(
     Ok((bytes, secret))
 }
 
-/// Like [`encode`] when somebody else sits between the value and the writer, for `explain`.
 #[cfg(feature = "std")]
 #[track_caller]
 pub fn encode_through<T: Encode>(
     put: impl Fn(&mut Writer) -> Result<(), PakError>,
 ) -> Result<Vec<u8>, (PakError, String)> {
     let mut writer = Writer::new(Buffer::default(), 0);
-    let levels = const { own_levels::<T>() };
-    if let Err(error) = or_undo(&mut writer, |writer| encode_with(writer, levels, put)) {
+    if let Err(error) = or_undo(&mut writer, |writer| encode_limited::<T>(writer, put)) {
         return Err(error.reported("encode", type_name::<T>()));
     }
 
@@ -88,12 +149,15 @@ pub fn encode_through<T: Encode>(
     Ok(bytes)
 }
 
-/// What [`encode`] takes: something that is [`Encode`], a slice of them or a `str`.
+/// What [`encode`] takes. You get this for any [`Encode`], a slice of them or a `str`.
 #[diagnostic::on_unimplemented(
     message = "pakke can't send `{Self}`",
     note = "put `#[derive(Pak)]` on it when it's your own type"
 )]
 pub trait Message: sealed::Sealed {
+    /// The [`Bytes`](Encode::Bytes) of the type.
+    type Sent: SentBytes;
+
     #[doc(hidden)]
     fn first_capacity(&self) -> usize;
 
@@ -108,6 +172,8 @@ impl<T: Encode> sealed::Sealed for [T] {}
 impl sealed::Sealed for str {}
 
 impl<T: Encode> Message for T {
+    type Sent = T::Bytes;
+
     #[inline]
     fn first_capacity(&self) -> usize {
         self.initial_capacity()
@@ -115,12 +181,12 @@ impl<T: Encode> Message for T {
 
     #[inline]
     fn encode_root(&self, writer: &mut Writer) -> Result<(), PakError> {
-        encode_with(writer, const { own_levels::<T>() }, |writer| {
-            self.put_in(writer)
-        })
+        encode_limited::<T>(writer, |writer| self.put_in(writer))
     }
 }
 impl<T: Encode> Message for [T] {
+    type Sent = T::Bytes;
+
     fn first_capacity(&self) -> usize {
         Message::first_capacity(&self)
     }
@@ -130,6 +196,8 @@ impl<T: Encode> Message for [T] {
     }
 }
 impl Message for str {
+    type Sent = Vec<u8>;
+
     fn first_capacity(&self) -> usize {
         Message::first_capacity(&self)
     }
@@ -144,8 +212,6 @@ fn encode_or_undo<T: Message + ?Sized>(value: &T, writer: &mut Writer) -> Result
     or_undo(writer, |writer| value.encode_root(writer))
 }
 
-/// Everything is back like it was when this fails. A handwritten type can also catch a panic in here
-/// and carry on.
 #[inline]
 fn or_undo(
     writer: &mut Writer,
@@ -164,7 +230,6 @@ fn or_undo(
     Ok(())
 }
 
-/// The bytes go back to whoever they belong to, also when somebody's code panics halfway.
 struct Lent<'a> {
     owner: &'a mut Vec<u8>,
     writer: Writer,
@@ -177,6 +242,21 @@ impl Drop for Lent<'_> {
         let bytes = bytes.into_vec();
         *self.owner = bytes;
     }
+}
+
+#[inline]
+fn encode_limited<T: Encode>(
+    writer: &mut Writer,
+    put: impl Fn(&mut Writer) -> Result<(), PakError>,
+) -> Result<(), PakError> {
+    encode_with(writer, const { own_levels::<T>() }, put)?;
+
+    if const { T::MAX_BYTES < usize::MAX || T::MAX_ITEMS < usize::MAX } {
+        let items = usize::try_from(writer.items).unwrap_or(usize::MAX);
+        allowed(writer.position(), T::MAX_BYTES, WHOLE)?;
+        allowed(items, T::MAX_ITEMS, ITEMS)?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -204,7 +284,6 @@ fn encode_lists(
     #[cfg(feature = "std")]
     let inside = OUTER.with(|outer| {
         let inside = outer.depth.get() != IDLE;
-        // Somebody caught a panic in the last one, and that had a secret.
         #[cfg(feature = "zeroize")]
         if !inside {
             outer.found.set(false);
@@ -234,17 +313,12 @@ fn lent(bytes: Vec<u8>) -> Buffer {
     bytes
 }
 
-/// The message whose handwritten type or conversion is running. When it's read, one that got
-/// encoded in there uses up its depth and memory.
 #[cfg(feature = "std")]
 struct Outer {
-    /// `IDLE` when there isn't one.
     depth: Cell<usize>,
     memory: Cell<u64>,
     secret: Cell<bool>,
-    /// No `max_len`, this program is going to read it.
     trusted: Cell<bool>,
-    /// One of the messages in there had a secret, so whoever has its bytes now has one too.
     #[cfg(feature = "zeroize")]
     found: Cell<bool>,
 }
@@ -264,13 +338,20 @@ std::thread_local! {
     };
 }
 
-/// Every message in here goes out without `max_len`.
 #[cfg(feature = "std")]
 pub fn trusting<R>(run: impl FnOnce() -> R) -> R {
     OUTER.with(|outer| crate::same_program::trusting(&outer.trusted, run))
 }
 
-/// Only gets asked about something that's too long, so everybody else doesn't pay for it.
+fn apart<R>(run: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "std")]
+    let before = OUTER.with(|outer| outer.memory.get());
+    let result = run();
+    #[cfg(feature = "std")]
+    OUTER.with(|outer| outer.memory.set(before));
+    result
+}
+
 #[cold]
 pub fn is_trusted() -> bool {
     #[cfg(feature = "std")]
@@ -299,7 +380,6 @@ fn go_inside(_: &mut Writer, _: usize) -> Result<(), PakError> {
     Ok(())
 }
 
-/// If the type that's writing right now got a secret from another message.
 #[cfg(feature = "zeroize")]
 #[cold]
 pub fn has_found_secret() -> bool {
@@ -309,8 +389,6 @@ pub fn has_found_secret() -> bool {
     false
 }
 
-/// The same for a message that's thrown away. It also puts back what was `found` before it, and
-/// after the outermost one there's nobody left who has the secret.
 #[cfg(feature = "zeroize")]
 #[cold]
 pub fn gives_up_secret(_found: bool) -> bool {
@@ -324,11 +402,9 @@ pub fn gives_up_secret(_found: bool) -> bool {
     false
 }
 
-/// Runs somebody else's code from this depth, and says how much memory the messages in there need.
 #[cfg(feature = "std")]
 #[inline]
 pub fn foreign<R>(depth: usize, secret: bool, run: impl FnOnce() -> R) -> (R, u64) {
-    // Their code can panic, and this thread can still encode after that.
     struct Restore<'a> {
         outer: &'a Outer,
         depth: usize,
@@ -365,8 +441,12 @@ pub fn foreign<R>(_: usize, _: bool, run: impl FnOnce() -> R) -> (R, u64) {
     (run(), 0)
 }
 
-/// How many bytes [`Writer::unsigned`] takes.
-pub fn length_of(value: u64) -> usize {
+const NOT_OPEN: usize = usize::MAX;
+
+const BIG_ITEM: usize = 1024;
+const MOST_AHEAD: usize = 16 << 20;
+
+pub const fn length_of(value: u64) -> usize {
     (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
 }
 
@@ -406,46 +486,45 @@ fn long_varint(bytes: &mut Buffer, mut value: u64) {
 }
 
 impl Writer {
+    #[inline]
     fn new(bytes: Buffer, start: usize) -> Self {
         Self {
             bytes,
             start,
+            open: NOT_OPEN,
             memory: 0,
+            items: 0,
             tables: 0,
             depth: 0,
             secret: false,
             plain: false,
             trusted: false,
+            skips: false,
+            skipped: 0,
+            measures: false,
         }
     }
 
-    /// For handwritten types in a table, their bytes go after each other.
     pub(super) fn inside(depth: usize) -> Self {
         Self {
-            bytes: Buffer::default(),
-            start: 0,
-            memory: 0,
-            tables: 0,
             depth,
-            secret: false,
-            plain: false,
-            trusted: false,
+            ..Self::new(Buffer::default(), 0)
         }
     }
 
-    /// Back to what was there before this message.
     #[cold]
     #[inline(never)]
     fn undo(&mut self) {
         #[cfg(feature = "zeroize")]
-        zeroize::Zeroize::zeroize(&mut self.bytes[self.start..]);
+        super::buffer::wipe(&mut self.bytes[self.start..]);
         self.bytes.truncate(self.start);
+        self.skipped = 0;
         self.memory = 0;
+        self.items = 0;
         self.tables = 0;
         self.leave_outer();
     }
 
-    /// The one around it goes on like before, and it knows about our secret now.
     fn leave_outer(&mut self) {
         #[cfg(feature = "std")]
         OUTER.with(|outer| {
@@ -457,7 +536,7 @@ impl Writer {
         });
     }
 
-    // The reader only gives a message as much memory as its size allows, and a table can hold a lot more than that.
+    // The reader only gives a message as much memory as its size allows, so one that needs more gets longer.
     #[cold]
     #[inline(never)]
     fn pay(&mut self) -> Result<(), PakError> {
@@ -471,14 +550,17 @@ impl Writer {
         self.leave_outer();
         #[cfg(feature = "std")]
         OUTER.with(|outer| {
-            // Nobody looks for a secret when there's no memory to add.
+            // With 0 here nobody calls `had_messages`, and that's what finds the secret.
             #[cfg(feature = "zeroize")]
             let memory = memory.max(outer.found.get().into());
             outer.memory.set(outer.memory.get().saturating_add(memory));
         });
 
         let end = self.start.saturating_add(needed as usize);
-        if end > self.bytes.len() {
+        let length = self.bytes.len() + self.skipped;
+        if end > length && self.skips {
+            self.skipped += PADDING.len().max(end - length);
+        } else if end > length {
             self.bytes.extend_from_slice(PADDING);
             self.bytes.resize(end.max(self.bytes.len()), 0);
         }
@@ -490,9 +572,16 @@ impl Writer {
         self.secret
     }
 
-    /// How much of the message is written. In a list it can start over from 0, a long one keeps each field together.
+    /// How much of the message is written. In a long list it can start over from 0, each field is kept together there.
+    /// What a handwritten type wrote can still move a bit when its length goes in front.
     pub fn position(&self) -> usize {
-        self.bytes.len() - self.start
+        self.bytes.len() - self.start + self.skipped
+    }
+
+    #[cfg(feature = "zeroize")]
+    #[inline]
+    fn has_own_secret(&self) -> bool {
+        self.bytes.is_secret() && !self.secret
     }
 
     #[cfg(feature = "zeroize")]
@@ -503,6 +592,11 @@ impl Writer {
     #[inline]
     pub(super) fn custom<T: Encode>(&mut self, value: &T) -> Result<(), PakError> {
         self.charge(T::MEMORY.max(CALL_MEMORY));
+        // It can write a password like any other text, and only its `Bytes` say so.
+        #[cfg(feature = "zeroize")]
+        if const { <T::Bytes as SentBytes>::SECRET } {
+            self.mark_secret();
+        }
         self.deeper::<T>(|writer| {
             let (depth, secret) = (writer.depth, writer.secret);
             let (result, memory) = foreign(depth, secret, || value.encode_data(writer));
@@ -513,7 +607,6 @@ impl Writer {
         })
     }
 
-    /// Somebody else's code made messages of its own in here.
     #[cold]
     #[inline(never)]
     fn had_messages(&mut self, memory: u64) {
@@ -522,12 +615,70 @@ impl Writer {
         self.keep_found();
     }
 
-    /// The bytes with the secret are ours now.
     #[cfg(all(feature = "std", feature = "zeroize"))]
     fn keep_found(&mut self) {
         if OUTER.with(|outer| outer.found.replace(false)) {
             self.mark_secret();
         }
+    }
+
+    #[inline(never)]
+    fn widen(&mut self, start: usize, width: usize) {
+        let more = width - usize::from(self.bytes[start]);
+        let end = self.bytes.len();
+        self.bytes.resize(end + more, 0);
+        self.bytes.copy_within(start..end, start + more);
+        self.bytes[start] = width as u8;
+
+        #[cfg(feature = "zeroize")]
+        if let Some(places) = &mut self.bytes.places {
+            for range in places.ranges.iter_mut().filter(|range| range.start > start) {
+                *range = range.start + more..range.end + more;
+            }
+        }
+    }
+
+    // Leave room for a few more fields. One byte after a long text would double the buffer.
+    pub(super) fn reserve(&mut self, count: usize) {
+        if count > self.bytes.capacity() - self.bytes.len() {
+            self.bytes.reserve(count + 32);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn make_room(&mut self, count: usize) {
+        let extra = length_of(count as u64) + count;
+        self.reserve(extra);
+
+        // `Secret::put` remembers where it started, so nothing can move in there.
+        if self.open == NOT_OPEN || self.secret {
+            return;
+        }
+
+        let width = usize::from(self.bytes[self.open]);
+        let length = self.bytes.len() - self.open - width + extra;
+        let needed = length_of(length as u64);
+        if needed > width {
+            self.widen(self.open, needed);
+        }
+    }
+
+    #[inline(never)]
+    fn put_length(&mut self, start: usize) {
+        let width = usize::from(self.bytes[start]);
+        let length = self.bytes.len() - start - width;
+        let needed = length_of(length as u64);
+        if needed > width {
+            self.widen(start, needed);
+        }
+
+        let mut left = length;
+        for byte in &mut self.bytes[start..start + needed - 1] {
+            *byte = left as u8 | 0x80;
+            left >>= 7;
+        }
+        self.bytes[start + needed - 1] = left as u8;
     }
 
     #[inline]
@@ -543,7 +694,7 @@ impl Writer {
         result
     }
 
-    // A table would keep a copy of what's in it.
+    // A table would keep a copy of the secret.
     pub(super) fn packs<T: Encode>(&self, count: usize) -> bool {
         count >= T::MIN_ROWS && !self.plain && !self.secret
     }
@@ -558,12 +709,70 @@ impl Writer {
     }
 
     pub(super) fn rows<T: Encode>(&mut self, values: &[T]) -> Result<(), PakError> {
-        if self.packs::<T>(values.len()) {
+        if self.packs::<T>(values.len()) && !self.are_big(values)? {
             return self.table_rows(values);
         }
 
         self.count(values.len(), false)?;
-        values.iter().try_for_each(|value| value.put_in(self))
+        let Some((first, more)) = values.split_first() else {
+            return Ok(());
+        };
+        let start = self.bytes.len();
+        first.put_in(self)?;
+        self.expect(start, more.len());
+        more.iter().try_for_each(|value| value.put_in(self))
+    }
+
+    fn are_big<T: Encode>(&mut self, values: &[T]) -> Result<bool, PakError> {
+        if const { T::SLOTS.groups == 0 || T::SLOTS.streams > 0 } {
+            return Ok(false);
+        }
+        // The lists in this item would measure their own items again, and that doubles with every level.
+        if self.measures {
+            return Ok(false);
+        }
+
+        // With a length open `widen` can move the bytes, and then we cut off the wrong ones.
+        let open = mem::replace(&mut self.open, NOT_OPEN);
+        self.measures = true;
+        let few = [values.first(), values.get(values.len() / 2), values.last()];
+        let mut are_big = Ok(true);
+        for value in few.into_iter().flatten() {
+            are_big = self.length_apart(value).map(|length| length >= BIG_ITEM);
+            if !matches!(are_big, Ok(true)) {
+                break;
+            }
+        }
+
+        self.measures = false;
+        self.open = open;
+        are_big
+    }
+
+    fn length_apart<T: Encode>(&mut self, value: &T) -> Result<usize, PakError> {
+        let (start, skipped) = (self.bytes.len(), self.skipped);
+        let (memory, items, tables) = (self.memory, self.items, self.tables);
+        #[cfg(feature = "zeroize")]
+        let secrets = self.bytes.marks();
+
+        let written = value.put_in(self);
+        let length = self.bytes.len() - start + (self.skipped - skipped);
+        self.bytes.truncate(start);
+        #[cfg(feature = "zeroize")]
+        self.bytes.go_back(secrets);
+        self.skipped = skipped;
+        (self.memory, self.items, self.tables) = (memory, items, tables);
+        written.map(|()| length)
+    }
+
+    #[inline]
+    fn expect(&mut self, start: usize, more: usize) {
+        let each = self.bytes.len() - start;
+        if each > 64 && more > 0 && !self.skips {
+            let each = each + each / 32;
+            let most = self.bytes.len().max(MOST_AHEAD);
+            self.bytes.reserve(each.saturating_mul(more).min(most));
+        }
     }
 
     fn table_rows<T: Encode>(&mut self, values: &[T]) -> Result<(), PakError> {
@@ -584,7 +793,6 @@ impl Writer {
         )
     }
 
-    /// One copy for all types, `put` fills in the next rows.
     fn tables(
         &mut self,
         columns: Columns,
@@ -595,6 +803,8 @@ impl Writer {
     ) -> Result<(), PakError> {
         self.count(count, true)?;
         let mut table = Table::with_rows(slots, count.min(chunk));
+        table.measures = self.measures;
+        table.skips = self.skips;
         #[cfg(feature = "zeroize")]
         {
             table.places = self.bytes.places.is_some();
@@ -611,7 +821,6 @@ impl Writer {
         Ok(())
     }
 
-    /// The same for numbers, or for arrays of them as one long list.
     pub(super) fn number_rows<N: Number>(
         &mut self,
         rows: usize,
@@ -624,11 +833,11 @@ impl Writer {
             return Ok(());
         }
 
-        // An ArrayVec comes back through a table, with one more for every array around the numbers.
         self.tables = self.tables.max(16 * TABLE_MEMORY);
 
         if let Some(lanes) = N::lanes(values) {
-            write_numbers(&Blocks::list(lanes), N::LIST, &mut self.bytes);
+            let blocks = Blocks::list(lanes);
+            write_numbers(&blocks, N::LIST, self);
             return Ok(());
         }
 
@@ -659,7 +868,13 @@ impl Writer {
     /// Writes LEB128, so anything under 128 is one byte.
     #[inline]
     pub fn unsigned(&mut self, value: u64) {
-        varint(&mut self.bytes, value);
+        if value < 128 {
+            self.byte(value as u8);
+        } else if self.skips {
+            self.skipped += length_of(value);
+        } else {
+            long_varint(&mut self.bytes, value);
+        }
     }
 
     /// Writes zigzag LEB128, so small negative numbers stay small too.
@@ -671,6 +886,14 @@ impl Writer {
     /// Writes a `u128` as LEB128.
     #[inline]
     pub fn unsigned_wide(&mut self, mut value: u128) {
+        if value < 128 {
+            return self.byte(value as u8);
+        }
+        if self.skips {
+            self.skipped += (128 - (value | 1).leading_zeros() as usize).div_ceil(7);
+            return;
+        }
+
         while value >= 0x80 {
             self.bytes.push(value as u8 | 0x80);
             value >>= 7;
@@ -688,16 +911,84 @@ impl Writer {
     /// Writes the length and then the bytes.
     #[inline]
     pub fn slice(&mut self, bytes: &[u8]) {
-        self.length(bytes.len());
+        if self.skips {
+            self.skipped += length_of(bytes.len() as u64) + bytes.len();
+            return;
+        }
+
+        if bytes.len() > 127 {
+            self.make_room(bytes.len());
+        }
+        varint(&mut self.bytes, bytes.len() as u64);
         self.bytes.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    pub(super) fn byte(&mut self, byte: u8) {
+        if self.skips {
+            self.skipped += 1;
+        } else {
+            self.bytes.push(byte);
+        }
+    }
+
+    #[inline]
+    pub(super) fn fixed(&mut self, bytes: &[u8]) {
+        if self.skips {
+            self.skipped += bytes.len();
+        } else {
+            self.bytes.extend_from_slice(bytes);
+        }
     }
 }
 impl Sink for Writer {
     type Outer = ();
 
-    #[cfg_attr(fast, inline(always))]
-    fn stream(&mut self) -> Result<&mut Writer, PakError> {
-        Ok(self)
+    #[inline]
+    fn sized(
+        &mut self,
+        put: impl FnOnce(&mut Writer) -> Result<(), PakError>,
+    ) -> Result<(), PakError> {
+        struct Undo<'a> {
+            writer: &'a mut Writer,
+            start: usize,
+            outer: usize,
+            items: u64,
+            skipped: usize,
+        }
+        impl Drop for Undo<'_> {
+            fn drop(&mut self) {
+                self.writer.bytes.truncate(self.start);
+                self.writer.open = self.outer;
+                self.writer.items = self.items;
+                self.writer.skipped = self.skipped;
+            }
+        }
+
+        let start = self.bytes.len();
+        let skipped = self.skipped;
+        self.byte(1);
+        let outer = mem::replace(&mut self.open, start);
+        let undo = Undo {
+            items: self.items,
+            skipped,
+            writer: self,
+            start,
+            outer,
+        };
+        put(undo.writer)?;
+        mem::forget(undo);
+        self.open = outer;
+
+        let length = self.bytes.len() - start + (self.skipped - skipped) - 1;
+        if self.skips {
+            self.skipped += length_of(length as u64) - 1;
+        } else if length < 128 {
+            self.bytes[start] = length as u8;
+        } else {
+            self.put_length(start);
+        }
+        Ok(())
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -732,7 +1023,7 @@ impl Sink for Writer {
     #[cfg_attr(fast, inline(always))]
     fn tag<const VARIANTS: usize, const GROUPS: usize>(&mut self, tag: usize) {
         if const { VARIANTS <= 128 } {
-            self.bytes.push(tag as u8);
+            self.byte(tag as u8);
         } else {
             self.length(tag);
         }
@@ -758,6 +1049,9 @@ impl Sink for Writer {
             return self.count(0, false);
         }
 
+        if const { !T::BYTE } {
+            self.items += values.len() as u64;
+        }
         self.charge(item.saturating_mul(values.len()));
         self.deeper::<T>(|writer| T::put_list(values, writer))
     }
@@ -772,11 +1066,17 @@ impl Sink for Writer {
             return self.count(0, false);
         }
 
+        self.items += count as u64;
         self.charge(item.saturating_mul(count));
         let mut entries = entries;
         self.deeper::<E::Row>(|writer| {
             if !writer.packs::<E::Row>(count) {
                 writer.count(count, false)?;
+                let start = writer.bytes.len();
+                if let Some(first) = entries.next() {
+                    first.put_entry(writer)?;
+                    writer.expect(start, count - 1);
+                }
                 return entries.try_for_each(|entry| entry.put_entry(writer));
             }
 
@@ -812,7 +1112,7 @@ impl Sink for Writer {
 
     #[cfg_attr(fast, inline(always))]
     fn bytes<const N: usize>(&mut self, bytes: &[u8; N]) -> Result<(), PakError> {
-        self.bytes.extend_from_slice(bytes);
+        self.fixed(bytes);
         Ok(())
     }
 }

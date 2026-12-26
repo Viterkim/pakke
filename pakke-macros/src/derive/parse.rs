@@ -1,37 +1,42 @@
-use super::{Member, Missing, Options};
+use super::{Body, Member, Missing, Options, bounds::check_endless};
+use crate::names;
+use quote::ToTokens;
 use std::collections::HashSet;
 use syn::{
-    Attribute, Ident, LitStr, Meta, Path, Token, WherePredicate, ext::IdentExt,
-    punctuated::Punctuated,
+    Attribute, Ident, LitStr, Path, Token, Type, WherePredicate, ext::IdentExt,
+    meta::ParseNestedMeta, parse::Parse, punctuated::Punctuated,
 };
 
-pub fn options(attrs: &[Attribute]) -> syn::Result<Options> {
-    let mut options = Options {
-        krate: None,
-        bound: None,
-        secret: false,
-        default: None,
-        was: Vec::new(),
-    };
+fn attributes(attrs: &[Attribute]) -> impl Iterator<Item = &Attribute> {
+    attrs.iter().filter(|attr| attr.path().is_ident("pak"))
+}
 
-    for attribute in attrs
-        .iter()
-        .filter(|attribute| attribute.path().is_ident("pak"))
-    {
+fn value<T: Parse>(
+    meta: ParseNestedMeta<'_>,
+    slot: &mut Option<T>,
+    duplicate: &str,
+) -> syn::Result<()> {
+    if slot.is_some() {
+        return Err(meta.error(duplicate));
+    }
+
+    *slot = Some(meta.value()?.parse()?);
+    Ok(())
+}
+
+pub fn options(attrs: &[Attribute]) -> syn::Result<Options> {
+    let mut options = Options::default();
+
+    for attribute in attributes(attrs) {
         attribute.parse_nested_meta(|meta| {
             if meta.path.is_ident("crate") {
-                if options.krate.is_some() {
-                    return Err(meta.error("duplicate pak(crate = path)"));
-                }
-
-                options.krate = Some(meta.value()?.parse()?);
-                Ok(())
+                value(meta, &mut options.krate, "duplicate pak(crate = path)")
             } else if meta.path.is_ident("bound") {
                 if options.bound.is_some() {
                     return Err(meta.error("duplicate pak(bound = \"...\")"));
                 }
 
-                let written: syn::LitStr = meta.value()?.parse()?;
+                let written: LitStr = meta.value()?.parse()?;
                 let predicates = written
                     .parse_with(Punctuated::<WherePredicate, Token![,]>::parse_terminated)?;
 
@@ -52,18 +57,98 @@ pub fn options(attrs: &[Attribute]) -> syn::Result<Options> {
 
                 options.default = Some(meta.path);
                 Ok(())
+            } else if meta.path.is_ident("reset") {
+                Err(meta.error(
+                    "pak(reset) goes on the field whose old value can be thrown away",
+                ))
             } else if meta.path.is_ident("was") {
                 options.was.push(old_name(&meta.value()?.parse()?)?);
                 Ok(())
+            } else if meta.path.is_ident("as") {
+                value(meta, &mut options.send_as, "duplicate pak(as = Type)")
+            } else if meta.path.is_ident("remote") {
+                value(meta, &mut options.remote, "duplicate pak(remote = Type)")
+            } else if meta.path.is_ident("max_len") {
+                value(meta, &mut options.max_len, "duplicate pak(max_len = ...)")
+            } else if meta.path.is_ident("max_items") {
+                value(meta, &mut options.max_items, "duplicate pak(max_items = ...)")
+            } else if meta.path.is_ident("check") {
+                value(meta, &mut options.check, "duplicate pak(check = ...)")
             } else {
                 Err(meta.error(
-                    "expected pak(secret), pak(default), pak(was = \"OldName\"), pak(bound = \"...\") or pak(crate = path) on the type",
+                    "expected pak(as = Type), pak(remote = Type), pak(max_len = ...), pak(max_items = ...), pak(check = method), pak(secret), pak(default), pak(was = \"OldName\"), pak(bound = \"...\") or pak(crate = path) on the type",
                 ))
             }
         })?;
     }
 
+    check_send_as(&options)?;
     Ok(options)
+}
+
+fn check_send_as(options: &Options) -> syn::Result<()> {
+    let Some(wire) = &options.send_as else {
+        return Ok(());
+    };
+
+    let refused = if options.secret {
+        "pak(secret) can't be combined with pak(as = Type), send it as something that's a secret itself like Zeroizing<String>"
+    } else if options.default.is_some() {
+        "pak(default) can't be combined with pak(as = Type), it goes on the field or on the type this gets sent as"
+    } else if !options.was.is_empty() {
+        "nobody sees the name of a type with pak(as = Type), so there's no old one to find with pak(was)"
+    } else if options.max_items.is_some() {
+        "pak(max_items = ...) can't be combined with pak(as = Type), it goes on the type this gets sent as"
+    } else if options.remote.is_some() {
+        "pak(remote = Type) makes the conversions for a copy of a type, and pak(as = Type) needs your own"
+    } else if options.check.is_some() {
+        "pak(as = Type) already asks TryFrom or FromStr, so the check goes in there"
+    } else {
+        return Ok(());
+    };
+    Err(syn::Error::new_spanned(wire, refused))
+}
+
+const UNUSED_DEFAULT: &str = "a secret can only be read when nothing in it changed, so pak(default) never gets used in there";
+
+const UNUSED_RESET: &str = "a secret can only be read when nothing in it changed, so put pak(reset) on the field that holds it";
+
+pub fn check_fields(body: &Body, name: &Ident, options: &Options) -> syn::Result<()> {
+    if let Body::Enum(variants) = body {
+        let siblings: Vec<_> = variants
+            .iter()
+            .map(|variant| (variant.name.unraw().to_string(), variant.was.as_slice()))
+            .collect();
+        check_was(&siblings)?;
+    }
+
+    let hidden = options.secret;
+    if hidden {
+        for field in body.fields() {
+            if let Some(wire) = &field.send_as {
+                return Err(syn::Error::new_spanned(
+                    wire,
+                    "pak(secret) can't be combined with pak(as = Type)",
+                ));
+            }
+        }
+        if let Some(default) = &options.default {
+            return Err(syn::Error::new_spanned(default, UNUSED_DEFAULT));
+        }
+    }
+
+    for field in body.active() {
+        check_endless(field.wire(), name)?;
+        check_zeroizing(&field.ty)?;
+        if hidden && field.reset {
+            return Err(syn::Error::new_spanned(&field.ty, UNUSED_RESET));
+        }
+        if hidden && field.missing.is_some() {
+            return Err(syn::Error::new_spanned(&field.ty, UNUSED_DEFAULT));
+        }
+    }
+
+    Ok(())
 }
 
 fn old_name(written: &LitStr) -> syn::Result<LitStr> {
@@ -71,13 +156,12 @@ fn old_name(written: &LitStr) -> syn::Result<LitStr> {
     Ok(LitStr::new(&name.to_string(), written.span()))
 }
 
-/// The first one in a tuple was called `0`.
+/// A named field can refer to an old tuple field by position, like `#[pak(was = "0")]`.
 pub fn is_place(name: &LitStr) -> bool {
     let name = name.value();
     !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// What the fields next to each other are called and what they were, or the variants.
 pub fn check_was(names: &[(String, &[LitStr])]) -> syn::Result<()> {
     let mut seen = HashSet::new();
     for name in names.iter().flat_map(|(_, was)| *was) {
@@ -123,119 +207,140 @@ fn check_secret(secret: &Path) -> syn::Result<()> {
     ))
 }
 
-pub fn is_packed(attrs: &[Attribute]) -> syn::Result<bool> {
-    let mut packed = false;
-    for attribute in attrs
-        .iter()
-        .filter(|attribute| attribute.path().is_ident("repr"))
-    {
-        let options = attribute.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
-        packed |= options
-            .iter()
-            .any(|option| option.path().is_ident("packed"));
+/// Without the feature pakke can't tell that a `Zeroizing` is a secret, and an `as` would send it in the open.
+pub fn check_zeroizing(ty: &Type) -> syn::Result<()> {
+    if cfg!(feature = "zeroize") {
+        return Ok(());
     }
-    Ok(packed)
+
+    let mut names = HashSet::new();
+    names::collect(ty.to_token_stream(), &mut names);
+    match names.contains("Zeroizing") {
+        true => Err(syn::Error::new_spanned(
+            ty,
+            "a Zeroizing is a secret, that needs the `zeroize` feature of pakke",
+        )),
+        false => Ok(()),
+    }
 }
 
 pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()> {
     let mut secret = None;
-    for attribute in attrs {
-        if attribute.path().is_ident("pak") {
-            attribute.parse_nested_meta(|meta| {
-                if meta.path.is_ident("skip") {
-                    if field.skip {
-                        return Err(meta.error("duplicate pak(skip)"));
-                    }
-
-                    field.skip = true;
-                    Ok(())
-                } else if meta.path.is_ident("secret") {
-                    if secret.is_some() {
-                        return Err(meta.error("duplicate pak(secret)"));
-                    }
-
-                    secret = Some(meta.path);
-                    Ok(())
-                } else if meta.path.is_ident("as") {
-                    if field.send_as.is_some() {
-                        return Err(meta.error("duplicate pak(as = Type)"));
-                    }
-
-                    field.send_as = Some(meta.value()?.parse()?);
-                    Ok(())
-                } else if meta.path.is_ident("max_len") {
-                    if field.max_len.is_some() {
-                        return Err(meta.error("duplicate pak(max_len = ...)"));
-                    }
-
-                    field.max_len = Some(meta.value()?.parse()?);
-                    Ok(())
-                } else if meta.path.is_ident("default") {
-                    if field.missing.is_some() {
-                        return Err(meta.error("duplicate pak(default)"));
-                    }
-
-                    field.missing = Some(match meta.input.peek(Token![=]) {
-                        true => Missing::Value(meta.value()?.parse()?),
-                        false => Missing::Default,
-                    });
-                    Ok(())
-                } else if meta.path.is_ident("was") {
-                    let name: LitStr = meta.value()?.parse()?;
-                    field.was.push(match is_place(&name) {
-                        true => name,
-                        false => old_name(&name)?,
-                    });
-                    Ok(())
-                } else {
-                    Err(meta.error(
-                        "expected pak(default), pak(was = \"old_name\"), pak(skip), pak(as = Type), pak(secret) or pak(max_len = ...)",
-                    ))
+    for attribute in attributes(attrs) {
+        attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("skip") {
+                if field.skip {
+                    return Err(meta.error("duplicate pak(skip)"));
                 }
-            })?;
-        }
+
+                field.skip = true;
+                Ok(())
+            } else if meta.path.is_ident("secret") {
+                if secret.is_some() {
+                    return Err(meta.error("duplicate pak(secret)"));
+                }
+
+                secret = Some(meta.path);
+                Ok(())
+            } else if meta.path.is_ident("as") {
+                value(meta, &mut field.send_as, "duplicate pak(as = Type)")
+            } else if meta.path.is_ident("max_len") {
+                value(meta, &mut field.max_len, "duplicate pak(max_len = ...)")
+            } else if meta.path.is_ident("check") {
+                value(meta, &mut field.check, "duplicate pak(check = ...)")
+            } else if meta.path.is_ident("max_items") {
+                Err(meta.error(
+                    "pak(max_items = ...) counts everything in the message, so it goes on the type. For this list alone put pak(max_len = ...) on the field",
+                ))
+            } else if meta.path.is_ident("default") {
+                if field.missing.is_some() {
+                    return Err(meta.error("duplicate pak(default)"));
+                }
+
+                field.missing = Some(match meta.input.peek(Token![=]) {
+                    true => Missing::Value(meta.value()?.parse()?),
+                    false => Missing::Default,
+                });
+                Ok(())
+            } else if meta.path.is_ident("reset") {
+                if field.reset {
+                    return Err(meta.error("duplicate pak(reset)"));
+                }
+                if meta.input.peek(Token![=]) {
+                    return Err(meta.error(
+                        "pak(reset) has no value of its own, write it like pak(default = 80, reset)",
+                    ));
+                }
+
+                field.reset = true;
+                Ok(())
+            } else if meta.path.is_ident("was") {
+                let name: LitStr = meta.value()?.parse()?;
+                field.was.push(match is_place(&name) {
+                    true => name,
+                    false => old_name(&name)?,
+                });
+                Ok(())
+            } else {
+                Err(meta.error(
+                    "expected pak(default), pak(reset), pak(was = \"old_name\"), pak(skip), pak(as = Type), pak(secret), pak(max_len = ...) or pak(check = method)",
+                ))
+            }
+        })?;
     }
 
     if let Some(secret) = secret {
         check_secret(&secret)?;
-        if field.skip || field.send_as.is_some() {
+        if field.skip {
             return Err(syn::Error::new_spanned(
                 secret,
-                "pak(secret) can't be combined with pak(skip) or pak(as = Type)",
+                "a skipped field isn't sent, so remove either pak(skip) or pak(secret)",
             ));
         }
 
-        field.secret = true;
+        field.marked = true;
     }
 
-    if field.skip
-        && let Some(ty) = &field.send_as
-    {
+    if !field.skip {
+        return Ok(());
+    }
+
+    if let Some(ty) = &field.send_as {
         return Err(syn::Error::new_spanned(
             ty,
             "a skipped field isn't sent, so remove either pak(skip) or pak(as = Type)",
         ));
     }
 
-    if field.skip
-        && let Some(max_len) = &field.max_len
-    {
+    if let Some(max_len) = &field.max_len {
         return Err(syn::Error::new_spanned(
             max_len,
             "a skipped field isn't sent, so there's no length for max_len to check",
         ));
     }
 
-    if field.skip
-        && let Some(was) = field.was.first()
-    {
+    if let Some(check) = &field.check {
+        return Err(syn::Error::new_spanned(
+            check,
+            "a skipped field isn't sent, so there's nothing to check",
+        ));
+    }
+
+    if let Some(was) = field.was.first() {
         return Err(syn::Error::new_spanned(
             was,
             "a skipped field isn't sent, so there's nothing to find under its old name",
         ));
     }
 
-    if field.skip && field.missing.is_some() {
+    if field.reset {
+        return Err(syn::Error::new_spanned(
+            &field.ty,
+            "a skipped field isn't sent, so there's no old value to reset",
+        ));
+    }
+
+    if field.missing.is_some() {
         return Err(syn::Error::new_spanned(
             &field.ty,
             "a skipped field always gets its Default, so remove either pak(skip) or pak(default)",
@@ -245,12 +350,15 @@ pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()>
     Ok(())
 }
 
-/// What the variant was called before.
 pub fn variant_options(variant: &syn::Variant) -> syn::Result<Vec<LitStr>> {
     let mut was = Vec::new();
-    let options = variant.attrs.iter();
-    for attribute in options.filter(|attribute| attribute.path().is_ident("pak")) {
+    for attribute in attributes(&variant.attrs) {
         attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("reset") {
+                return Err(meta.error(
+                    "pak(reset) goes on a field in the variant. For a variant that's gone put pak(default) on the enum",
+                ));
+            }
             if !meta.path.is_ident("was") {
                 return Err(meta.error(
                     "expected pak(was = \"OldName\") on a variant, everything else goes on its fields or on the enum",

@@ -1,6 +1,5 @@
-//! When the second key of a `[Key; 2]` is broken the first one has to be wiped. Only a handwritten type knows how
-//! that goes for itself, and nobody tells a `[T; 2]` that its `T` has a `Zeroize`. The derive sees both, so it
-//! spells the type out in these.
+//! When the second key of a `[Key; 2]` is broken the first one has to be wiped, and nobody tells a `[T; 2]` that its
+//! `T` has a `Zeroize`. The derive sees both, so it spells the type out in these.
 
 use crate::{Encode, Failed, Fill, Guard, Pak, Reader, Source, Wipe, impls::wrong_length, slot};
 use alloc::{boxed::Box, vec::Vec};
@@ -11,22 +10,20 @@ use zeroize::Zeroize;
 pub trait Piece {
     type Value: Pak;
 
-    /// There's a handwritten type in it. Everything else already gets wiped where it's read.
     const OWN: bool;
 
-    fn get(reader: &mut Reader<'_>, max: usize) -> Result<Self::Value, Failed>;
+    fn get(reader: &mut Reader<'_>) -> Result<Self::Value, Failed>;
 
     fn zero(value: &mut Self::Value, secret: bool);
 }
 
-/// Something that only comes whole.
 pub struct Whole<T>(PhantomData<T>);
 impl<T: Pak + Wipe> Piece for Whole<T> {
     type Value = T;
 
     const OWN: bool = T::HANDWRITTEN;
 
-    fn get(reader: &mut Reader<'_>, _: usize) -> Result<T, Failed> {
+    fn get(reader: &mut Reader<'_>) -> Result<T, Failed> {
         T::get_from(reader)
     }
 
@@ -36,22 +33,22 @@ impl<T: Pak + Wipe> Piece for Whole<T> {
     }
 }
 
-/// A `Vec`.
 pub struct Many<P>(PhantomData<P>);
 impl<P: Piece> Piece for Many<P> {
     type Value = Vec<P::Value>;
 
     const OWN: bool = P::OWN;
 
-    fn get(reader: &mut Reader<'_>, max: usize) -> Result<Self::Value, Failed> {
+    fn get(reader: &mut Reader<'_>) -> Result<Self::Value, Failed> {
         if !P::OWN {
-            return reader.list(max, const { slot::<P::Value>() }, Self::zero);
+            return reader.list(usize::MAX, const { slot::<P::Value>() }, Self::zero);
         }
 
-        let (count, packed) = reader.count(max)?;
+        let (count, packed) = reader.count(usize::MAX)?;
         if count == 0 && !packed {
             return Ok(Vec::new());
         }
+        reader.check(reader.budget.count_items(count))?;
         reader.charge(const { slot::<P::Value>() }.saturating_mul(count))?;
         reader.deeper::<P::Value, _>(|reader| match packed {
             true => P::Value::get_list(reader, count, true, Self::zero),
@@ -66,15 +63,14 @@ impl<P: Piece> Piece for Many<P> {
     }
 }
 
-/// A `Box<[T]>`.
 pub struct Slice<P>(PhantomData<P>);
 impl<P: Piece> Piece for Slice<P> {
     type Value = Box<[P::Value]>;
 
     const OWN: bool = P::OWN;
 
-    fn get(reader: &mut Reader<'_>, max: usize) -> Result<Self::Value, Failed> {
-        Many::<P>::get(reader, max).map(Vec::into_boxed_slice)
+    fn get(reader: &mut Reader<'_>) -> Result<Self::Value, Failed> {
+        Many::<P>::get(reader).map(Vec::into_boxed_slice)
     }
 
     fn zero(values: &mut Self::Value, secret: bool) {
@@ -83,19 +79,17 @@ impl<P: Piece> Piece for Slice<P> {
     }
 }
 
-/// An `Option`.
 pub struct Maybe<P>(PhantomData<P>);
 impl<P: Piece> Piece for Maybe<P> {
     type Value = Option<P::Value>;
 
     const OWN: bool = P::OWN;
 
-    fn get(reader: &mut Reader<'_>, _: usize) -> Result<Self::Value, Failed> {
-        // One that's there gets read by its own pieces, and it says itself what's wrong with the byte in front.
+    fn get(reader: &mut Reader<'_>) -> Result<Self::Value, Failed> {
         match reader.rest.first() {
-            Some(1) if P::OWN => {
+            Some(1) => {
                 reader.tag::<2, 1>()?;
-                P::get(reader, usize::MAX).map(Some)
+                P::get(reader).map(Some)
             }
             _ => Self::Value::get_from(reader),
         }
@@ -113,7 +107,7 @@ impl<P: Piece, const N: usize> Piece for [P; N] {
 
     const OWN: bool = P::OWN;
 
-    fn get(reader: &mut Reader<'_>, _: usize) -> Result<Self::Value, Failed> {
+    fn get(reader: &mut Reader<'_>) -> Result<Self::Value, Failed> {
         if !P::OWN {
             return Self::Value::get_from(reader);
         }
@@ -135,7 +129,7 @@ fn get_all<P: Piece>(reader: &mut Reader<'_>, count: usize) -> Result<Vec<P::Val
 
     let mut guard = Guard::new(&mut values, Many::<P>::zero, reader.is_secret());
     for _ in 0..count {
-        let value = P::get(reader, usize::MAX)?;
+        let value = P::get(reader)?;
         reader.check(Fill::add(&mut *guard, value))?;
     }
     guard.disarm();
@@ -150,14 +144,14 @@ macro_rules! tuple {
             const OWN: bool = $($piece::OWN)||+;
 
             #[allow(non_snake_case)]
-            fn get(reader: &mut Reader<'_>, _: usize) -> Result<Self::Value, Failed> {
+            fn get(reader: &mut Reader<'_>) -> Result<Self::Value, Failed> {
                 if !Self::OWN {
                     return Self::Value::get_from(reader);
                 }
 
                 $(let mut $piece;)+
                 let guards = ($({
-                    $piece = match $piece::get(reader, usize::MAX) {
+                    $piece = match $piece::get(reader) {
                         Ok(value) => value,
                         Err(_) => return Err(reader.blame("tuple", stringify!($index))),
                     };

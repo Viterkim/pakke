@@ -1,6 +1,6 @@
 use super::{
-    CALL_MEMORY, Encode, Failed, Fill, Guard, Number, PADDING, Pak, PakError, PakReason, Reader,
-    Slots, Source, deeper, levels, memory_budget, own_levels, slot,
+    CALL_MEMORY, Encode, Failed, Fill, Guard, ITEMS, Number, PADDING, Pak, PakError, PakReason,
+    Reader, Slots, Source, WHOLE, deeper, levels, memory_budget, own_levels, slot,
     table::{
         Columns,
         column::{fill_numbers, number_arrays, numbers},
@@ -8,12 +8,25 @@ use super::{
     },
     types::Budget,
 };
-use alloc::{string::String, vec::Vec};
+#[cfg(feature = "zeroize")]
+use crate::SentBytes;
+use alloc::{boxed::Box, string::String, vec::Vec};
 #[cfg(feature = "zeroize")]
 use core::mem;
 use core::{any::type_name, cell::Cell, mem::ManuallyDrop, ops::Range};
 
-/// Reads a `T` back from bytes [`encode`](crate::encode()) made from the same type.
+/// Reads one message from [`encode`](crate::encode()).
+///
+/// There's no type in the bytes, so swapping two `u32` fields just gives you the wrong numbers. For files use
+/// [`save`](crate::save()) and [`load`](crate::load()).
+///
+/// # Limits
+///
+/// A few bytes can mean millions of items, so a message can use 16 MiB plus 512 bytes per input byte. Put
+/// `#[pak(max_len = 4096, max_items = 100)]` on the type for less than that. A `Box` or a map can still abort on a full
+/// heap.
+///
+/// Don't decode untrusted recursive data on a small chip. You can run out of stack before pakke stops at 128 levels.
 #[track_caller]
 pub fn decode<T: Pak>(bytes: &[u8]) -> Result<T, (PakError, String)> {
     match Budget::with(|budget| budget.decode(bytes, memory_budget(bytes.len()))) {
@@ -22,7 +35,6 @@ pub fn decode<T: Pak>(bytes: &[u8]) -> Result<T, (PakError, String)> {
     }
 }
 
-/// The `decode_data` of everything with a derive.
 #[inline]
 pub fn decode_derived<T: Pak>(reader: &mut Reader<'_>) -> Result<T, PakError> {
     T::get_from(reader).map_err(|failed| reader.why(failed))
@@ -30,41 +42,25 @@ pub fn decode_derived<T: Pak>(reader: &mut Reader<'_>) -> Result<T, PakError> {
 
 const IDLE: u64 = u64::MAX;
 
-/// Gives back what a message inside another one didn't use, also when somebody's code panics.
 pub struct Restore<'a> {
     budget: &'a Budget,
+    outer: Option<Box<Outer>>,
+}
+struct Outer {
     left: u64,
     limit: u64,
     depth: usize,
-    /// 0 or 1. With a bool the `Result` around this puts its tag in there, and copying that in odd
-    /// pieces makes every small decode 20 cycles slower.
-    trusted: usize,
-    converted: usize,
+    items: u64,
+    max_items: u64,
+    trusted: bool,
     error: Option<PakError>,
 }
 impl Drop for Restore<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.left != IDLE {
-            return self.nested();
-        }
-
-        self.budget.left.set(IDLE);
-    }
-}
-impl Restore<'_> {
-    #[cold]
-    #[inline(never)]
-    fn nested(&mut self) {
-        let left = self.left - self.budget.limit.get() + self.budget.left.get();
-        self.budget.left.set(left);
-        self.budget.limit.set(self.limit);
-        self.budget.depth.set(self.depth);
-        self.budget.trusted.set(self.trusted != 0);
-        self.budget.converted.set(self.converted != 0);
-
-        if self.error.is_some() {
-            self.budget.error.set(self.error.take());
+        match self.outer.take() {
+            Some(outer) => self.budget.go_back(*outer),
+            None => self.budget.left.set(IDLE),
         }
     }
 }
@@ -80,21 +76,17 @@ impl Budget {
             left: Cell::new(IDLE),
             limit: Cell::new(0),
             depth: Cell::new(0),
+            items: Cell::new(u64::MAX),
+            max_items: Cell::new(u64::MAX),
             secret: Cell::new(false),
             trusted: Cell::new(false),
             trust_next: Cell::new(false),
-            converted: Cell::new(false),
             #[cfg(feature = "zeroize")]
             watched: Cell::new(false),
             #[cfg(feature = "zeroize")]
             secrets: ManuallyDrop::new(Cell::new(Vec::new())),
             error: ManuallyDrop::new(Cell::new(None)),
         }
-    }
-
-    /// No message on this thread, so the next one isn't inside another.
-    pub fn is_idle(&self) -> bool {
-        self.left.get() == IDLE
     }
 
     #[cfg(feature = "std")]
@@ -116,7 +108,6 @@ impl Budget {
         self.left.get() == IDLE
     }
 
-    /// Starts a message that can use this much memory, or carries on in the one we're in.
     #[inline]
     pub fn start(&self, limit: u64, levels: usize) -> Result<Restore<'_>, PakError> {
         let limit = limit.min(IDLE - 1);
@@ -128,57 +119,89 @@ impl Budget {
         self.limit.set(limit);
         Ok(Restore {
             budget: self,
-            left: IDLE,
-            limit: 0,
-            depth: 0,
-            trusted: 0,
-            converted: 0,
-            error: None,
+            outer: None,
         })
     }
 
-    // A message on its own is as big as the program made it. One inside a message can repeat.
     #[cold]
     #[inline(never)]
     fn start_nested(&self, limit: u64, levels: usize) -> Result<Restore<'_>, PakError> {
-        let restore = Restore {
-            budget: self,
+        let outer = Outer {
             left: self.left.get(),
             limit: self.limit.get(),
             depth: self.depth.get(),
-            // Somebody else could have sent this one, unless `same_program::decode` just said so.
-            trusted: self.trusted.replace(self.trust_next.replace(false)).into(),
-            converted: self.converted.replace(false).into(),
+            items: self.items.replace(u64::MAX),
+            max_items: self.max_items.replace(u64::MAX),
+            // This one can be from a stranger, unless `same_program::decode` just said it isn't.
+            trusted: self.trusted.replace(self.trust_next.replace(false)),
             // A Drop can decode while the message around it is already failing.
             error: self.error.take(),
         };
 
-        let limit = limit.min(restore.left);
+        let (limit, depth) = (limit.min(outer.left), outer.depth);
+        let restore = Restore {
+            budget: self,
+            outer: Some(Box::new(outer)),
+        };
         self.left.set(limit);
         self.limit.set(limit);
-        self.depth.set(deeper(restore.depth, levels)?);
+        self.depth.set(deeper(depth, levels)?);
         Ok(restore)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn go_back(&self, outer: Outer) {
+        let left = outer.left - self.limit.get() + self.left.get();
+        self.left.set(left);
+        self.limit.set(outer.limit);
+        self.depth.set(outer.depth);
+        self.items.set(outer.items);
+        self.max_items.set(outer.max_items);
+        self.trusted.set(outer.trusted);
+
+        if outer.error.is_some() {
+            self.error.set(outer.error);
+        }
     }
 
     #[inline]
     pub fn decode<T: Pak>(&self, bytes: &[u8], limit: u64) -> Result<T, PakError> {
         let _restore = self.start(limit, const { own_levels::<T>() })?;
-        self.read_all(bytes)
+        self.limited::<T, _>(bytes.len(), || self.read_all(bytes))
     }
 
-    /// For bytes that `decode_from` made. In there two keys of a map can't turn into one without a word.
-    pub fn decode_converted<T: Pak>(&self, bytes: &[u8], limit: u64) -> Result<T, PakError> {
+    #[inline]
+    pub fn limited<T: Pak, R>(
+        &self,
+        length: usize,
+        read: impl FnOnce() -> Result<R, PakError>,
+    ) -> Result<R, PakError> {
         struct Back<'a>(&'a Budget);
         impl Drop for Back<'_> {
             fn drop(&mut self) {
-                self.0.converted.set(false);
+                self.0.items.set(u64::MAX);
+                self.0.max_items.set(u64::MAX);
             }
         }
 
-        let _restore = self.start(limit, const { own_levels::<T>() })?;
+        if const { T::MAX_BYTES < usize::MAX } {
+            self.within(length, T::MAX_BYTES, WHOLE)?;
+        }
+        if const { T::MAX_ITEMS == usize::MAX } {
+            return read();
+        }
+
         let _back = Back(self);
-        self.converted.set(true);
-        self.read_all(bytes)
+        self.items.set(T::MAX_ITEMS as u64);
+        self.max_items.set(T::MAX_ITEMS as u64);
+        read()
+    }
+
+    pub fn decode_converted<T: Pak>(&self, bytes: &[u8], limit: u64) -> Result<T, PakError> {
+        let _restore = self.start(limit, const { own_levels::<T>() })?;
+        // Converted bytes aren't packed, so their length says nothing about `max_len`. The old ones got checked.
+        self.limited::<T, _>(0, || self.read_all(bytes))
     }
 
     #[inline]
@@ -210,7 +233,6 @@ impl Budget {
         Ok(value)
     }
 
-    /// What a message ends with when its value needs more memory than its size would allow.
     #[cold]
     #[inline(never)]
     pub fn padding(&self, reader: &Reader<'_>) -> Result<(), PakError> {
@@ -247,7 +269,25 @@ impl Budget {
         }
     }
 
-    /// Something that was only there for a moment is gone again.
+    #[inline]
+    pub fn count_items(&self, count: usize) -> Result<(), PakError> {
+        match self.items.get().checked_sub(count as u64) {
+            Some(left) => {
+                self.items.set(left);
+                Ok(())
+            }
+            None => self.too_many(count),
+        }
+    }
+
+    #[cold]
+    fn too_many(&self, count: usize) -> Result<(), PakError> {
+        let max = self.max_items.get();
+        let count = (max - self.items.get()).saturating_add(count as u64);
+        let [count, max] = [count, max].map(|many| usize::try_from(many).unwrap_or(usize::MAX));
+        self.over(count, max, ITEMS)
+    }
+
     pub fn refund(&self, bytes: usize) {
         self.left.set(self.left.get() + bytes as u64);
     }
@@ -271,21 +311,17 @@ impl Budget {
         self.fail(self.why(Failed).in_field(ty, field))
     }
 
-    /// The error behind a [`Failed`].
     #[cold]
     pub fn why(&self, _: Failed) -> PakError {
         let error = self.error.take();
         error.unwrap_or_else(|| PakError::invalid("this failed without saying why", None))
     }
 
-    /// For tables. A secret never writes one, but it can hold a message from before it was a secret.
     #[cfg_attr(fast, inline(always))]
     pub fn in_secret(&self) -> bool {
         cfg!(feature = "zeroize") && self.secret.get()
     }
 
-    /// Reads something and says where the secrets in it were. The ones in a message inside a
-    /// handwritten type too, and those can be in bytes that aren't ours.
     #[cfg(feature = "zeroize")]
     pub fn watch<R>(&self, read: impl FnOnce() -> R) -> (R, Vec<Range<usize>>) {
         struct Back<'a> {
@@ -295,7 +331,6 @@ impl Budget {
         }
         impl Drop for Back<'_> {
             fn drop(&mut self) {
-                // There's only some left when their code panicked.
                 let found = self.budget.secrets.take();
                 if self.watched {
                     self.before.extend(found);
@@ -332,9 +367,8 @@ impl Budget {
         self.secrets.set(secrets);
     }
 
-    /// For a message that has to stay hidden, all of it. An older one can have a secret where the type has something
-    /// else now. And a handwritten type can carry on after a message in it failed, nobody knows what's in the part
-    /// that wasn't read then.
+    /// Hides all of the message in `explain`. An older one can have its secret in another place, and after an error
+    /// nobody knows what's in the part that wasn't read.
     #[cfg(feature = "zeroize")]
     pub fn saw_message(&self, bytes: &[u8]) {
         if self.watched.get() {
@@ -343,21 +377,17 @@ impl Budget {
         }
     }
 
-    /// Runs somebody else's code from this depth.
     #[inline]
     pub fn foreign<R>(&self, depth: usize, secret: bool, run: impl FnOnce() -> R) -> R {
-        // Their code can panic, and this thread can still decode after that.
         struct Back<'a> {
             budget: &'a Budget,
             depth: usize,
             secret: bool,
-            converted: bool,
         }
         impl Drop for Back<'_> {
             fn drop(&mut self) {
                 self.budget.depth.set(self.depth);
                 self.budget.secret.set(self.secret);
-                self.budget.converted.set(self.converted);
             }
         }
 
@@ -365,8 +395,6 @@ impl Budget {
             budget: self,
             depth: self.depth.replace(depth),
             secret: self.secret.get(),
-            // What they wrote only gets copied, so they read it like always.
-            converted: self.converted.replace(false),
         };
         self.secret.set(secret || back.secret);
         run()
@@ -379,12 +407,11 @@ impl<'a> Reader<'a> {
         self.secret
     }
 
-    /// How much of the message is read. In a list it can start over from 0, a long one keeps each field together.
+    /// How much of the message is read. In a long list it can start over from 0, each field is kept together there.
     pub fn position(&self) -> usize {
         self.total - self.rest.len()
     }
 
-    /// The same message, on some bytes from the middle of it.
     pub(super) fn inside(&self, bytes: &'a [u8], depth: usize) -> Self {
         Self {
             rest: bytes,
@@ -406,19 +433,44 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    /// The error for a handwritten impl, or for whoever called one.
     #[doc(hidden)]
     pub fn why(&self, failed: Failed) -> PakError {
         self.budget.why(failed)
     }
 
     #[inline]
-    pub(super) fn custom<T: Pak>(&mut self) -> Result<T, Failed> {
+    pub(super) fn custom<T: Pak>(mut self) -> Result<T, Failed> {
         self.charge(T::MEMORY.max(CALL_MEMORY))?;
-        self.deeper::<T, _>(|reader| {
+        #[cfg(feature = "zeroize")]
+        if const { <T::Bytes as SentBytes>::SECRET } {
+            self.budget.saw_message(self.rest);
+        }
+        let mut value = self.deeper::<T, _>(|reader| {
             let budget = reader.budget;
             let (depth, secret) = (reader.depth, reader.secret);
             budget.check(budget.foreign(depth, secret, || T::decode_data(reader)))
+        })?;
+
+        if let Err(error) = self.end() {
+            value.wipe(true);
+            return Err(self.fail(error));
+        }
+        Ok(value)
+    }
+
+    #[inline]
+    pub(super) fn next(&mut self, length: usize) -> Result<Self, PakError> {
+        let start = self.position();
+        let Ok(bytes) = self.take(length) else {
+            #[cfg(feature = "zeroize")]
+            self.budget.saw_message(self.rest);
+            return Err(truncated());
+        };
+
+        Ok(Self {
+            rest: bytes,
+            total: start + length,
+            ..*self
         })
     }
 
@@ -435,7 +487,6 @@ impl<'a> Reader<'a> {
         result
     }
 
-    /// How many items are in a list, and if they're in a table.
     #[inline]
     pub(super) fn count(&mut self, max: usize) -> Result<(usize, bool), Failed> {
         let twice = self.unsigned();
@@ -483,7 +534,7 @@ impl<'a> Reader<'a> {
         )
     }
 
-    /// One copy for all types. `read` gets asked to make room first, with 0 rows.
+    /// Calls `read` with 0 rows first, to make room.
     fn tables(
         &mut self,
         columns: Columns,
@@ -506,12 +557,11 @@ impl<'a> Reader<'a> {
             }
             left -= rows;
             read(self.budget, &mut table, rows)?;
-            self.check(table.close())?;
+            table.close();
         }
         Ok(())
     }
 
-    /// The same without going through rows.
     pub(super) fn number_rows<N: Number>(
         &mut self,
         count: usize,
@@ -536,7 +586,6 @@ impl<'a> Reader<'a> {
         N::read_all(self, values)
     }
 
-    /// Matrices with nothing packed, or nothing at all when it's anything else.
     pub(super) fn raw_rows<T: Number, const N: usize, const M: usize>(
         &mut self,
         count: usize,
@@ -589,9 +638,9 @@ impl<'a> Reader<'a> {
         Ok(values)
     }
 
-    // A table would keep a copy of what's in the secret.
+    // A table would keep a copy of the secret.
     pub(super) fn check_table(&self, count: usize) -> Result<(), PakError> {
-        // Somebody else's code in a secret can have a message from before it was one.
+        // A handwritten type in a secret can hold a message from before it was one, so that one can have a table.
         let secret = self.secret && !self.budget.secret.get();
         if count == 0 || secret {
             return Err(PakError::invalid("this list can't have columns", None));
@@ -603,7 +652,7 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn read<T: Pak>(&mut self) -> Result<T, PakError> {
         self.budget.charge(const { slot::<T>() })?;
-        // Ours is still too deep after a panic that they caught.
+        // When somebody caught a panic in here `self.depth` is still too deep, the one in the budget isn't.
         let outer = self.budget.depth.get();
         self.depth = deeper(outer, const { own_levels::<T>().saturating_sub(1) })?;
         let value = T::get_from(self);
@@ -612,7 +661,6 @@ impl<'a> Reader<'a> {
         value.map_err(|failed| self.budget.why(failed))
     }
 
-    /// Reads one byte.
     #[inline]
     pub fn byte(&mut self) -> Result<u8, PakError> {
         let (&byte, rest) = self.rest.split_first().ok_or_else(truncated)?;
@@ -630,7 +678,6 @@ impl<'a> Reader<'a> {
         Ok(taken)
     }
 
-    /// Reads the next `N` bytes.
     #[inline]
     pub fn array<const N: usize>(&mut self) -> Result<[u8; N], PakError> {
         let (taken, rest) = self.rest.split_first_chunk().ok_or_else(truncated)?;
@@ -706,9 +753,10 @@ impl<'a> Source<'a> for Reader<'a> {
         self.budget
     }
 
-    #[cfg_attr(fast, inline(always))]
-    fn stream(&mut self) -> Result<&mut Reader<'a>, Failed> {
-        Ok(self)
+    #[inline]
+    fn sized(&mut self) -> Result<Reader<'a>, Failed> {
+        let length = self.budget.check(self.length())?;
+        self.budget.check(self.next(length))
     }
 
     fn plain(&mut self) -> Option<&mut Reader<'a>> {
@@ -743,7 +791,7 @@ impl<'a> Source<'a> for Reader<'a> {
     #[cfg_attr(fast, inline(always))]
     fn tag<const VARIANTS: usize, const GROUPS: usize>(&mut self) -> Result<usize, Failed> {
         if const { VARIANTS <= 128 } {
-            // Whoever matches on it has to refuse the ones past the last variant anyway.
+            // The match on the tag has to refuse the ones past the last variant anyway.
             return self.budget.check(self.byte()).map(usize::from);
         }
 
@@ -781,6 +829,9 @@ impl<'a> Source<'a> for Reader<'a> {
             return Ok(Vec::new());
         }
 
+        if const { !T::BYTE } {
+            self.check(self.budget.count_items(count))?;
+        }
         self.charge(item.saturating_mul(count))?;
         self.deeper::<T, _>(|reader| T::get_list(reader, count, packed, wipe))
     }
@@ -797,6 +848,9 @@ impl<'a> Source<'a> for Reader<'a> {
             return Ok(0);
         }
 
+        if !(T::BYTE && is_list(into)) {
+            self.check(self.budget.count_items(count))?;
+        }
         self.charge(item.saturating_mul(count))?;
         self.deeper::<T, _>(|reader| reader.rows(count, packed, into))?;
         Ok(count)
@@ -822,6 +876,10 @@ impl<'a> Source<'a> for Reader<'a> {
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Failed> {
         self.budget.check(self.array())
     }
+}
+
+const fn is_list<T, F: Fill<T>>(_: &F) -> bool {
+    F::LIST
 }
 
 #[inline]

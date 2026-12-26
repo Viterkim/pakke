@@ -1,8 +1,8 @@
 #[cfg(feature = "std")]
 use crate::opaque_size;
 use crate::{
-    Encode, Entry, Failed, Fill, Guard, Pak, PakError, Parts, Shape, Sink, Slots, Source, Walk,
-    aggregate_size, alignment, slot, stack_size,
+    Encode, Entry, Failed, Fill, Guard, Most, Pak, PakError, Parts, Shape, Sink, Slots, Source,
+    Walk, aggregate_size, alignment, slot, stack_size,
     table::{Group, write::Table},
 };
 use alloc::{
@@ -16,13 +16,16 @@ use core::mem;
 #[cfg(feature = "std")]
 use std::collections::{HashMap, HashSet};
 
-/// A row of a map.
 pub struct Pair<K, V>(K, V);
 impl<K: Encode, V: Encode> Encode for Pair<K, V> {
+    type Bytes = together!(K::Bytes, V::Bytes);
+
+    const SHOWS: bool = K::SHOWS || V::SHOWS;
     const INLINE: usize =
         aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[K::INLINE, V::INLINE]]);
     const STACK: usize = stack_size(Self::INLINE, &[&[K::STACK, V::STACK]]);
     const SLOTS: Slots = Slots::sum(&[K::SLOTS, V::SLOTS]);
+    const MOST: Most = Most::fields(&[K::MOST, V::MOST]);
     const BORROWS: bool = K::BORROWS || V::BORROWS;
     const ALIGN: usize = alignment::<Self>(Self::BORROWS, &[K::ALIGN, V::ALIGN]);
 
@@ -97,7 +100,6 @@ const fn first<T: Encode>() -> usize {
     slot::<T>().saturating_mul(11).saturating_add(128)
 }
 
-/// A `BTreeMap` counts the same, so this has room for the state of any hasher people use.
 #[cfg(feature = "std")]
 const fn hashed<H>() -> usize {
     let size = opaque_size::<H>();
@@ -108,12 +110,11 @@ const fn hashed<H>() -> usize {
     }
 }
 
-/// Only the type itself knows when two of its keys are the same.
 #[cold]
 fn merged(names: &[&str]) -> PakError {
     let name = names.first().copied().unwrap_or_default();
     PakError::new(format!(
-        "two of its {name}s are the same now, and one of them would be lost"
+        "two of its {name}s are the same, and one of them would be lost"
     ))
 }
 
@@ -131,8 +132,15 @@ macro_rules! map {
             $key: $($bound +)+,
             $($hasher: BuildHasher + Default,)?
         {
+            type Bytes = together!($($param::Bytes),+);
+
+            const SHOWS: bool = $($param::SHOWS)||+;
             const INLINE: usize = $inline;
             const SLOTS: Slots = Slots::LIST;
+            const MOST: Most = <$row>::MOST
+                .endless(item::<$row>(), <$row>::MIN_ROWS)
+                .with_memory(first::<$row>())
+                .inside();
 
             #[cfg(feature = "zeroize")]
             fn wipe(&mut self, $secret: bool) {
@@ -151,7 +159,7 @@ macro_rules! map {
             }
 
             fn columns(walk: &mut dyn Walk) {
-                walk.list(Group::list::<$row>(item::<$row>()));
+                walk.list(Group::entries::<$row>(item::<$row>()));
             }
 
             fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
@@ -184,7 +192,7 @@ macro_rules! map {
 
                 guard.disarm();
                 let mut values = $done(values);
-                if values.len() != count && source.budget().converted.get() {
+                if values.len() != count {
                     values.wipe(source.is_secret());
                     return Err(source.budget().fail(merged(&[$($name),+])));
                 }
@@ -287,7 +295,6 @@ impl<T: Pak + Ord> Fill<T> for BTreeSet<T> {
     fill_set!();
 }
 
-/// A list of sorted rows turns into a tree up to 8 times faster than they do one by one.
 pub enum Sorted<T, B> {
     Rows(Vec<T>),
     Tree(B),
@@ -346,9 +353,8 @@ impl<T, B: Tree<T>> Fill<T> for Sorted<T, B> {
 }
 
 pub trait Tree<T>: Pak + Fill<T> {
-    /// Asks everything std asks when it builds a tree. A set gets sorted with `<`, so a type with a
-    /// derived `PartialOrd` and its own `Ord` ends up in the wrong order, and std panics when the
-    /// answers don't add up.
+    /// std sorts a set with `<`. A type with a derived `PartialOrd` and its own `Ord` can end up in the
+    /// wrong order or make std panic, so ask both.
     fn before(row: &T, next: &T) -> bool;
 
     fn build(rows: Vec<T>) -> Self;

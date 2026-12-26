@@ -12,7 +12,6 @@ pub fn trimmed(path: &str) -> &str {
 }
 
 impl Trace<'_> {
-    /// The next thing starts here, and this is what it should be.
     pub fn expect(&mut self, name: &str) {
         self.expected.clear();
         self.expected.push_str(name);
@@ -24,7 +23,6 @@ impl Trace<'_> {
         if let Some(refusal) = &self.refusal
             && self.start >= refusal.at
         {
-            // Decode takes a list of byte arrays in one go. When it's cut short we get to the end ourselves.
             let truncated = matches!(refusal.error.reason, PakReason::Truncated);
             if end > self.start && !truncated {
                 return Err(Stop::Passed);
@@ -59,7 +57,6 @@ impl Trace<'_> {
         Ok(())
     }
 
-    /// A value, when nothing in it can be from a secret.
     pub fn value_line(&mut self, ty: &str, value: &str, is_long: bool) -> Result<(), Stop> {
         if self.covers(is_long) {
             self.hide(self.start..self.reader.position());
@@ -76,7 +73,7 @@ impl Trace<'_> {
         }
     }
 
-    /// With a wrong tag the lengths in a table are letters too.
+    /// With a wrong tag the lengths in a table can be letters of a secret.
     pub fn hides(&self, show: Show<'_>) -> bool {
         match show {
             Show::Number(_) | Show::Word(_) => self.covers(false),
@@ -85,7 +82,6 @@ impl Trace<'_> {
         }
     }
 
-    /// Everything in here gets hidden like that, or like it was already.
     pub fn covered(
         &mut self,
         cover: Cover,
@@ -99,7 +95,7 @@ impl Trace<'_> {
         Ok(())
     }
 
-    /// For what's in a list, there can be any number of those.
+    /// A list can have any number of small numbers, together they're long enough for a key.
     pub fn list_cover(&self) -> Cover {
         match self.cover {
             Cover::Nothing => Cover::Nothing,
@@ -146,13 +142,12 @@ impl Trace<'_> {
         self.stars.push(range);
     }
 
-    /// Hides the secrets that somebody just read from the bytes in `place`.
     pub fn hide_secrets(&mut self, secrets: Vec<Range<usize>>, place: Range<usize>) {
         let start = self.bytes.as_ptr() as usize;
         let end = start + self.bytes.len();
 
         for secret in secrets {
-            // A handwritten type can unpack its bytes first, and then it's anywhere in there.
+            // A handwritten type can unpack its bytes first, and then the secret can come from any of them.
             if secret.start < start || secret.end > end {
                 self.hide(place.clone());
             } else if !secret.is_empty() {
@@ -161,7 +156,15 @@ impl Trace<'_> {
         }
     }
 
-    /// Prints where it stopped, and with `snapshot` every byte that isn't in there yet.
+    pub fn hide_noted(&mut self, place: Range<usize>) {
+        let secrets = self.notes.iter();
+        let secrets =
+            secrets.map(|secret| secret.start.max(place.start)..secret.end.min(place.end));
+        for secret in secrets.collect::<Vec<_>>() {
+            self.hide(secret);
+        }
+    }
+
     pub fn finish(&mut self, result: Result<(), Stop>) {
         let stuck = match result {
             Ok(()) | Err(Stop::Passed) => None,
@@ -184,17 +187,30 @@ impl Trace<'_> {
         }
     }
 
-    /// Why, without what it found there when that can be a part of a secret.
+    /// What it found there can be a piece of a secret, so that part gets left out.
     fn why(&self, error: &PakError) -> String {
         match &error.reason {
             _ if self.cover == Cover::Nothing => reason(error),
-            PakReason::Refused { .. } => "its error can have the secret in it".into(),
+            PakReason::TypeChanged { .. } | PakReason::ValueRefused { .. } => {
+                "its error can have the secret in it".into()
+            }
             PakReason::Invalid { msg, .. } => msg.to_string(),
             PakReason::MaxLen { max, unit, .. } => format!("too many {unit}, max {max}"),
+            PakReason::NotSaved { .. } => "not a file from save".into(),
             PakReason::TooDeep { .. }
             | PakReason::TooMuchMemory { .. }
             | PakReason::Allocation { .. }
-            | PakReason::Truncated => reason(error),
+            | PakReason::UnsaidSecret { .. }
+            | PakReason::Truncated
+            | PakReason::Empty
+            | PakReason::Broken
+            | PakReason::CutOff { .. }
+            | PakReason::OtherType { .. }
+            | PakReason::NoFile { .. }
+            | PakReason::File { .. }
+            | PakReason::NotFlushed { .. }
+            | PakReason::OldCache { .. }
+            | PakReason::OtherFormat { .. } => reason(error),
         }
     }
 
@@ -210,7 +226,6 @@ impl Trace<'_> {
         );
     }
 
-    /// A mistake in the rows of a table, when `error` is what decode ran into.
     pub fn suspect(&mut self, error: PakError) -> Result<(), Stop> {
         let Some(refusal) = &self.refusal else {
             return Err(error.into());
@@ -228,7 +243,6 @@ impl Trace<'_> {
         Ok(())
     }
 
-    /// Everything else in the table was fine, so it was the suspect.
     pub fn blame_suspect(&mut self) -> Result<(), Stop> {
         let Some(suspect) = self.suspect.take() else {
             return Ok(());
@@ -241,7 +255,6 @@ impl Trace<'_> {
         Err(suspect.error.into())
     }
 
-    /// The bytes were fine, but the value isn't.
     fn refused(&mut self, refusal: &Refusal) {
         if let Some(passed) = self.passed {
             self.output.truncate(passed);
@@ -307,7 +320,6 @@ impl Trace<'_> {
         Ok(())
     }
 
-    /// Prints the first eight and the last two when there's a lot of them.
     pub fn several(
         &mut self,
         count: usize,

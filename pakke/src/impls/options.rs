@@ -1,13 +1,21 @@
 use crate::{
-    Encode, Failed, Guard, Pak, PakError, Parts, Shape, Sink, Slots, Source, TABLE_STACK, Walk,
-    aggregate_size, alignment, stack_size, table::write,
+    Encode, Failed, GetMax, Guard, Held, MaxLen, Most, Pak, PakError, Parts, Reader, Shape, Sink,
+    Slots, Source, TABLE_STACK, Walk, aggregate_size, alignment, sealed::Sealed, stack_size,
+    table::write,
 };
+use alloc::vec::Vec;
 use core::convert::Infallible;
 
 impl<T: Encode> Encode for Option<T> {
+    type Bytes = T::Bytes;
+
+    const SHOWS: bool = T::SHOWS;
     const INLINE: usize = aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[], &[T::INLINE]]);
     const STACK: usize = stack_size(Self::INLINE.saturating_add(TABLE_STACK), &[&[T::STACK]]);
     const SLOTS: Slots = Slots::variants(2, 1);
+    const MAX_BYTES: usize = T::MAX_BYTES.saturating_add(1);
+    const MAX_ITEMS: usize = T::MAX_ITEMS;
+    const MOST: Most = T::MOST.optional();
     const BORROWS: bool = T::BORROWS;
     const ALIGN: usize = alignment::<Self>(Self::BORROWS, &[T::ALIGN]);
 
@@ -19,8 +27,7 @@ impl<T: Encode> Encode for Option<T> {
     }
 
     fn wire_shape(shape: &mut impl Shape) {
-        shape.container(format_args!("Option"));
-        shape.item::<T>("Some");
+        shape.option::<T>();
     }
 
     #[cfg(feature = "zeroize")]
@@ -59,17 +66,70 @@ impl<T: Pak> Pak for Option<T> {
         match source.tag::<2, 1>()? {
             0 => Ok(None),
             1 => source.variant(0).map(Some),
-            tag => Err(source.fail(PakError::invalid(
-                "an Option starts with 0 or 1",
-                Some(tag as u64),
-            ))),
+            tag => Err(source.fail(no_option(tag))),
         }
     }
 
     through!(decode);
 }
 
+#[cold]
+fn no_option(tag: usize) -> PakError {
+    PakError::invalid("an Option starts with 0 or 1", Some(tag as u64))
+}
+
+impl<T: Sealed> Sealed for Option<T> {}
+impl<T: MaxLen> MaxLen for Option<T> {
+    const UNIT: &'static str = T::UNIT;
+    const HELD: Held = Held {
+        options: T::HELD.options + 1,
+        ..T::HELD
+    };
+
+    fn max_len_count(&self) -> usize {
+        self.as_ref().map_or(0, MaxLen::max_len_count)
+    }
+
+    fn count_in(reader: &mut Reader<'_>) -> Result<usize, PakError> {
+        match reader.byte()? {
+            0 => Ok(0),
+            _ => T::count_in(reader),
+        }
+    }
+
+    #[inline]
+    fn put_max<S: Sink>(&self, sink: &mut S, max: usize) -> Result<(), PakError> {
+        let Some(value) = self else {
+            return self.put_in(sink);
+        };
+
+        sink.tag::<2, 1>(1);
+        let outer = sink.enter(0, T::SLOTS)?;
+        value.put_max(sink, max)?;
+        sink.leave(outer);
+        Ok(())
+    }
+}
+impl<T: GetMax> GetMax for Option<T> {
+    #[inline]
+    fn get_max<'a, S: Source<'a>>(source: &mut S, max: usize) -> Result<Self, Failed> {
+        match source.tag::<2, 1>()? {
+            0 => Ok(None),
+            1 => {
+                let outer = source.enter(0, T::SLOTS)?;
+                let value = T::get_max(source, max)?;
+                source.leave(outer);
+                Ok(Some(value))
+            }
+            tag => Err(source.fail(no_option(tag))),
+        }
+    }
+}
+
 impl<T: Encode, E: Encode> Encode for Result<T, E> {
+    type Bytes = together!(T::Bytes, E::Bytes);
+
+    const SHOWS: bool = T::SHOWS || E::SHOWS;
     const INLINE: usize =
         aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[T::INLINE], &[E::INLINE]]);
     const STACK: usize = stack_size(
@@ -77,6 +137,7 @@ impl<T: Encode, E: Encode> Encode for Result<T, E> {
         &[&[T::STACK], &[E::STACK]],
     );
     const SLOTS: Slots = Slots::variants(2, 2);
+    const MOST: Most = Most::variants(&[T::MOST, E::MOST]).inside();
     const BORROWS: bool = T::BORROWS || E::BORROWS;
     const ALIGN: usize = alignment::<Self>(Self::BORROWS, &[T::ALIGN, E::ALIGN]);
 
@@ -137,7 +198,10 @@ impl<T: Pak, E: Pak> Pak for Result<T, E> {
 }
 
 impl Encode for Infallible {
+    type Bytes = Vec<u8>;
+
     const STACK: usize = 0;
+    const MOST: Most = Most::NOTHING;
     const SLOTS: Slots = Slots::NONE;
 
     fn wire_shape(shape: &mut impl Shape) {
@@ -163,7 +227,10 @@ impl Pak for Infallible {
 }
 
 impl Encode for () {
+    type Bytes = Vec<u8>;
+
     const INLINE: usize = 0;
+    const MOST: Most = Most::NOTHING;
     const STACK: usize = 0;
     const SLOTS: Slots = Slots::NONE;
 
@@ -192,9 +259,13 @@ impl Pak for () {
 macro_rules! tuple {
     ($(($($ty:ident:$index:tt),+)),* $(,)?) => { $(
         impl<$($ty: Encode),+> Encode for ($($ty,)+) {
+            type Bytes = together!($($ty::Bytes),+);
+
+            const SHOWS: bool = $($ty::SHOWS)||+;
             const INLINE: usize = aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[$($ty::INLINE),+]]);
             const STACK: usize = stack_size(Self::INLINE, &[&[$($ty::STACK),+]]);
             const SLOTS: Slots = Slots::sum(&[$($ty::SLOTS),+]);
+            const MOST: Most = Most::fields(&[$($ty::MOST),+]);
             const BORROWS: bool = $($ty::BORROWS)||+;
             const ALIGN: usize = alignment::<Self>(Self::BORROWS, &[$($ty::ALIGN),+]);
 

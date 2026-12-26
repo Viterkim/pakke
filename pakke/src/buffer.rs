@@ -7,25 +7,36 @@ use core::{
 };
 use zeroize::Zeroize;
 
+/// `zeroize` on a `&mut [u8]` goes byte by byte, that takes longer than writing the bytes did.
+pub fn wipe(bytes: &mut [u8]) {
+    let (start, words, end) = bytemuck::pod_align_to_mut::<u8, u128>(bytes);
+    start.zeroize();
+    words.zeroize();
+    end.zeroize();
+}
+
+/// Also the spare room, there could have been a longer message in there before.
+pub fn wipe_all(bytes: &mut Vec<u8>) {
+    bytes.resize(bytes.capacity(), 0);
+    wipe(bytes);
+    bytes.clear();
+}
+
 #[derive(Default)]
 pub struct Places {
     pub ranges: Vec<Range<usize>>,
-    /// How many of the secrets these are. One in a message that somebody made by hand isn't in here.
     pub known: usize,
 }
 
 #[derive(Default)]
 pub struct Buffer {
     bytes: Vec<u8>,
-    /// How many secrets went in here. After the first one all of it gets wiped.
     pub secrets: usize,
-    /// Where those are, when `explain` asks.
     pub places: Option<Places>,
-    /// It came with somebody else's bytes in it, and those can be a secret too.
+    /// The caller's bytes are in here too and those can be a secret, so growing has to wipe the old buffer.
     lent: bool,
-    /// How far the bytes went before some got cut off. Those have to go too when it's a secret after all.
+    /// How far the bytes went before a truncate. When a secret shows up later, that part gets wiped too.
     cut: usize,
-    /// The type around this message already had a secret from another one.
     pub found: bool,
 }
 impl Buffer {
@@ -48,7 +59,20 @@ impl Buffer {
         self.wipe_cut();
     }
 
-    /// These bytes just went in at the end.
+    pub fn marks(&self) -> (usize, usize, usize) {
+        let places = self.places.as_ref();
+        let (ranges, known) = places.map_or((0, 0), |places| (places.ranges.len(), places.known));
+        (self.secrets, ranges, known)
+    }
+
+    pub fn go_back(&mut self, (secrets, ranges, known): (usize, usize, usize)) {
+        self.secrets = secrets;
+        if let Some(places) = &mut self.places {
+            places.ranges.truncate(ranges);
+            places.known = known;
+        }
+    }
+
     pub fn place_all(&mut self, from: &Self) {
         let start = self.len() - from.len();
         if let Some(places) = &mut self.places
@@ -100,7 +124,7 @@ impl Buffer {
         let mut next = Vec::with_capacity(capacity);
         next.extend_from_slice(&self.bytes);
 
-        self.bytes.zeroize();
+        wipe_all(&mut self.bytes);
         self.bytes = next;
     }
 
@@ -155,9 +179,8 @@ impl DerefMut for Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // Nobody took them, so somebody's code failed or panicked.
         if gives_up_secret(self.found) || self.secrets > 0 {
-            self.bytes.zeroize();
+            wipe_all(&mut self.bytes);
         }
     }
 }

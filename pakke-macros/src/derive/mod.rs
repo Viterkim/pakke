@@ -2,24 +2,35 @@ mod bounds;
 mod convert;
 mod generate;
 mod impls;
+mod layout;
 mod parse;
+mod remote;
+mod sent;
+mod whole;
 
 pub use generate::expand;
-use syn::{Expr, LitStr, Path, Type, WherePredicate};
+use syn::{Expr, Ident, LitStr, Path, Type, WherePredicate};
 
+const GUARDS: bool = cfg!(feature = "zeroize");
+
+#[derive(Default)]
 pub struct Options {
     pub krate: Option<Path>,
     pub bound: Option<Vec<WherePredicate>>,
     pub secret: bool,
-    /// The `default` in `#[pak(default)]`.
     pub default: Option<Path>,
     pub was: Vec<LitStr>,
+    pub send_as: Option<Box<Type>>,
+    pub remote: Option<Path>,
+    pub max_len: Option<Expr>,
+    pub max_items: Option<Expr>,
+    pub check: Option<Path>,
 }
 
-/// What an older file gets for a field it doesn't have.
 pub enum Missing {
     Default,
     Value(Expr),
+    FromStruct,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -34,14 +45,22 @@ pub struct Member {
     pub ty: Type,
     pub send_as: Option<Box<Type>>,
     pub skip: bool,
-    pub secret: bool,
+    pub marked: bool,
     pub max_len: Option<Expr>,
+    pub check: Option<Path>,
     pub missing: Option<Missing>,
-    /// What it was called before.
+    pub reset: bool,
     pub was: Vec<LitStr>,
 }
 
 pub struct Shape {
+    pub name: Ident,
+    pub was: Vec<LitStr>,
     pub style: Style,
     pub members: Vec<Member>,
+}
+
+pub enum Body {
+    Struct(Shape),
+    Enum(Vec<Shape>),
 }

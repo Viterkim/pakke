@@ -10,39 +10,27 @@ use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
 
-/// The columns of a type when all we have is its shape. Every read takes the next row.
-///
-/// The boxes keep it small, there's one of these on the stack for every level of a table in a table.
+/// Keep the lanes boxed, there's one of these on the stack for every level of a table in a table.
 pub enum Cols<'a> {
-    /// Also all the numbers of an array, when a list of it is one long column.
     Number(Box<Lanes<'a>>),
-    /// The two halves of a u128.
     Wide([Box<Lanes<'a>>; 2]),
-    /// One for each byte, or for every eight of them.
     Bytes(Vec<Lanes<'a>>),
     Text(Box<Lanes<'a>>, &'a str),
     Parts(Vec<Self>),
-    /// The variants that are in there by their tag, each only has the rows that are that variant.
     Enum(Box<Lanes<'a>>, Vec<(u64, Vec<Self>)>),
-    /// What's in a Box or a big array, that's a table with its own number of rows.
     Rows(Vec<Self>),
     List(Box<Lanes<'a>>, Vec<Self>),
-    /// With how many rows are left in it.
-    Stream(Box<Reader<'a>>, usize),
+    Stream(Box<Lanes<'a>>, &'a [u8]),
 }
 
-/// The variants that are in there, with how many rows each has.
 type Groups = Vec<(usize, usize)>;
 
-/// One column, 64 rows of it at a time.
 #[derive(Clone)]
 pub struct Lanes<'a> {
     column: Column<'a>,
     units: [Unit; 8],
     row: usize,
-    /// Where the rows in `units` stop.
     end: usize,
-    /// Rows that aren't in `units` yet.
     left: usize,
 }
 impl Lanes<'_> {
@@ -79,7 +67,6 @@ impl Lanes<'_> {
         })
     }
 
-    /// The next rows of a column with one byte in each.
     pub fn next_bytes(&mut self, most: usize) -> Result<&[u8], PakError> {
         if self.row == self.end {
             self.refill()?;
@@ -98,7 +85,6 @@ impl Drop for Lanes<'_> {
 }
 
 impl<'a> Convert<'_, 'a> {
-    /// The columns of what's in a list, a map or a set.
     pub fn open_items(
         &mut self,
         list: usize,
@@ -120,12 +106,6 @@ impl<'a> Convert<'_, 'a> {
         Ok(cols)
     }
 
-    /// `list` for the items of a list or a big array, a flat one has all its numbers in one column there.
-    ///
-    /// An enum in a table can have the same enum in a table of its own, so this goes as deep as the
-    /// message says and everything that opens more of them is in here.
-    ///
-    /// `step` knows what the fields are called, a type that's gone doesn't have one.
     #[inline(never)]
     fn open(
         &mut self,
@@ -150,7 +130,6 @@ impl<'a> Convert<'_, 'a> {
         }
 
         let one = |rows| (None, vec![(0, rows)]);
-        // How many times a row has its parts, and if those are in a table of their own.
         let (mut times, mut inside) = (1, false);
         let (tags, groups) = match node.form {
             Form::Number(_) | Form::Bytes(_) | Form::Text | Form::Secret | Form::Handwritten => {
@@ -179,7 +158,7 @@ impl<'a> Convert<'_, 'a> {
 
                 let columns = nodes[item].columns.unwrap_or(0);
                 if columns == 0 {
-                    // There can be a billion of them, so they all read from the same nothing.
+                    // There can be a billion of them without any bytes, so open the item once and not `count` times.
                     inside = true;
                     one(rows)
                 } else if columns.saturating_mul(count) > ARRAY_COLUMNS {
@@ -200,7 +179,8 @@ impl<'a> Convert<'_, 'a> {
                 Some(variant) => variant.parts.as_slice(),
                 None => &[],
             };
-            self.charge(parts.len())?;
+            // Parts without any columns only pay here.
+            self.charge_table((times * parts.len()).saturating_mul(size_of::<Cols<'_>>()))?;
             if let Form::Enum = node.form {
                 self.charge_variant(parts, rows)?;
             }
@@ -250,7 +230,6 @@ impl<'a> Convert<'_, 'a> {
         Ok(Cols::List(lengths, items))
     }
 
-    /// The tag of every row, and which variants have how many of them.
     #[inline(never)]
     fn open_tags(
         &mut self,
@@ -283,8 +262,9 @@ impl<'a> Convert<'_, 'a> {
                 Cols::Text(lengths, str::from_utf8(text)?)
             }
             _ => {
-                let bytes = reader.slice()?;
-                Cols::Stream(Box::new(reader.inside(bytes, 0)), rows)
+                let lengths = self.lanes(LENGTH, rows, reader)?;
+                let bytes = reader.take(lengths.column.sum(rows)?)?;
+                Cols::Stream(lengths, bytes)
             }
         })
     }
@@ -322,6 +302,7 @@ impl<'a> Convert<'_, 'a> {
         reader: &mut Reader<'a>,
     ) -> Result<Box<Lanes<'a>>, PakError> {
         self.charge_table(size_of::<Lanes<'_>>())?;
+        self.charge(rows)?;
         let mut lanes = Box::new(Lanes {
             column: Column::new(kind, 0),
             units: [[0; 8]; 8],
@@ -343,7 +324,7 @@ fn rows_of(tags: &Lanes<'_>, variants: usize, rows: usize) -> Result<Groups, Pak
         return Ok(counts.filter(|&(_, rows)| rows > 0).collect());
     }
 
-    // The shape can have a million variants, and there can be a table like this for every row.
+    // The shape can have a million variants, and there can be a small table like this for every row.
     let mut tags = tags.clone();
     let mut counts = BTreeMap::new();
     for _ in 0..rows {

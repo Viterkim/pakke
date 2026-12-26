@@ -1,25 +1,25 @@
 use super::{
     Stop, Trace,
     print::trimmed,
-    schema::{Field, Form, Schema},
+    schema::{Field, Form, Read, Schema},
     show::{self, PREVIEW, Show, size},
 };
 use crate::{
-    Kind, PakError,
+    Kind, PakError, Reader,
+    encode::{Buffer, varint},
     table::{ARRAY_BYTES, BLOCK, CHUNK, LENGTH, Mode, Unit, VARIANT_MEMORY, column::Column},
 };
-use std::{fmt::Write, mem, ops::Range};
+use std::{fmt::Write, mem};
 
 impl<'a> Trace<'a> {
-    /// The columns of everything in a list.
     pub fn table(&mut self, ty: &Schema, rows: usize) -> Result<(), Stop> {
         let row = mem::replace(&mut self.row, self.path.len());
         let table = mem::replace(&mut self.table, true);
         self.indent += 1;
 
-        // Numbers are one long column, everything else gets a new table every so many rows.
         let item = self.first(&ty.fields)?;
-        let number = item.flat || item.form == Form::Leaf && item.numbers.len() == 1;
+        let number =
+            item.flat || item.form == Form::Leaf && item.numbers.len() == 1 && !item.is_alias;
         if rows <= CHUNK || number && ty.form != Form::Map {
             self.contents(ty, rows)?;
             self.blame_suspect()?;
@@ -45,7 +45,7 @@ impl<'a> Trace<'a> {
     }
 
     fn contents(&mut self, ty: &Schema, rows: usize) -> Result<(), Stop> {
-        // It stops here, or a type with a list of itself would go on forever.
+        // A type with a list of itself would go on forever.
         if rows == 0 {
             return Ok(());
         }
@@ -227,30 +227,40 @@ impl<'a> Trace<'a> {
         self.value_line(&format!("text, {}", size(length)), &text, true)
     }
 
-    /// The bytes of every row after each other, only the type itself knows where the next one starts.
     fn stream(&mut self, ty: &Schema, rows: usize) -> Result<(), Stop> {
+        let name = format!("{} length", ty.name);
+        let column = self.column(&name, LENGTH, rows, Show::Length)?;
+        let length = column.sum(rows)?;
+
         self.name_column();
         self.expect(&ty.name);
-        let bytes = self.reader.slice()?;
+        let bytes = self.reader.take(length)?;
         let end = self.reader.position();
-        let all = end - bytes.len()..end;
+        let all = end - length..end;
         let Some(read) = ty.read else {
-            return self.own_stream(ty, rows, all);
+            self.hide_noted(all);
+            return self.stream_line(ty);
         };
 
-        let mut stream = self.reader.inside(bytes, self.reader.depth);
+        let mut lengths = Vec::new();
+        each_block(&column, rows, |block| {
+            lengths.extend_from_slice(block);
+            true
+        })?;
+        let mut left = bytes;
         let (result, secrets) = self.reader.budget.watch(|| {
-            (0..rows)
-                .try_for_each(|_| read(&mut stream))
-                .and_then(|_| stream.end())
+            lengths.iter().try_for_each(|&length| {
+                let (row, rest) = left.split_at(length as usize);
+                left = rest;
+                self.row_of(row, read)
+            })
         });
         self.hide_secrets(secrets, all.clone());
         if self.covers(true) {
             self.hide(all);
         }
         if let Err(error) = result {
-            // Nobody looked at the rows after this one, and every column after it can be a piece of a
-            // secret now.
+            // Every column after this one can be a piece of a secret now.
             if self.secret && self.refusal.is_some() {
                 self.hide(self.start..self.bytes.len());
                 return Err(Stop::Passed);
@@ -258,26 +268,30 @@ impl<'a> Trace<'a> {
             self.suspect(error)?;
         }
 
-        self.stream_line(ty, rows)
+        self.stream_line(ty)
     }
 
-    fn own_stream(&mut self, ty: &Schema, rows: usize, all: Range<usize>) -> Result<(), Stop> {
-        let secrets = self.notes.tables.iter();
-        let secrets = secrets.map(|secret| secret.start.max(all.start)..secret.end.min(all.end));
-        for secret in secrets.collect::<Vec<_>>() {
-            self.hide(secret);
-        }
-        self.stream_line(ty, rows)
+    fn row_of(&self, row: &[u8], read: Read) -> Result<(), PakError> {
+        let mut message = Buffer::with_capacity(row.len() + 10);
+        #[cfg(feature = "zeroize")]
+        message.mark_secret();
+        varint(&mut message, row.len() as u64);
+        message.extend_from_slice(row);
+
+        read(&mut Reader {
+            rest: &message,
+            total: message.len(),
+            budget: self.reader.budget,
+            depth: self.reader.depth,
+            secret: false,
+        })
     }
 
-    fn stream_line(&mut self, ty: &Schema, rows: usize) -> Result<(), Stop> {
+    fn stream_line(&mut self, ty: &Schema) -> Result<(), Stop> {
         let size = size(self.reader.position() - self.start);
         match ty.form {
-            Form::Secret => self.line(format_args!("secret, {rows} rows, {size}")),
-            _ => self.line(format_args!(
-                "{} (handwritten), {rows} rows, {size}",
-                ty.name
-            )),
+            Form::Secret => self.line(format_args!("secret, {size}")),
+            _ => self.line(format_args!("{} (handwritten), {size}", ty.name)),
         }
     }
 
@@ -301,7 +315,6 @@ impl<'a> Trace<'a> {
         let mut column = Column::new(kind, 0);
         column.open(&mut self.reader, rows)?;
 
-        // Only a message that decode refused has to be read all the way, to find out which column did it.
         let mut values = Vec::new();
         let refused = self.refusal.is_some();
         let read = each_block(&column, rows, |block| {
@@ -311,7 +324,6 @@ impl<'a> Trace<'a> {
             refused
         });
         if let Err(error) = read {
-            // Decode reads this many right away.
             if rows <= BLOCK {
                 return Err(error.into());
             }
@@ -352,7 +364,6 @@ impl<'a> Trace<'a> {
     }
 }
 
-/// What the start of a column says about the rest of it.
 fn layout(column: &Column<'_>, rows: usize, show: Show<'_>) -> String {
     let width = column.width;
     let bits = if width == 1 { "bit" } else { "bits" };
@@ -377,7 +388,6 @@ fn layout(column: &Column<'_>, rows: usize, show: Show<'_>) -> String {
     }
 }
 
-/// Goes through the numbers of a column, for as long as `each` wants more of them.
 fn each_block(
     column: &Column<'_>,
     rows: usize,
