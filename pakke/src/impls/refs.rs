@@ -1,16 +1,17 @@
-use super::boxes::shared_size;
+use super::lists;
 use crate::{
-    Encode, Guard, MaxLen, PakError, Shape, Sink, Slots, Walk, Writer,
-    sealed::Sealed,
-    slot,
-    table::{Group, write},
+    Defaults, Encode, Failed, Guard, Held, MaxLen, Most, Pak, PakError, Parts, Reader, Shape, Sink,
+    Slots, Source, Walk, Writer, opaque_size, sealed::Sealed, slot, table::write,
 };
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use arrayvec::ArrayVec;
 use core::slice;
 
-/// Everything about it is what it points at, or it wouldn't have the same bytes.
+// The default constants can give &T and T different bytes.
 impl<T: Encode> Encode for &T {
+    type Bytes = T::Bytes;
+
+    const SHOWS: bool = T::SHOWS;
     const INLINE: usize = crate::inline::<T>();
     const MEMORY: usize = T::MEMORY;
     const VERSION: usize = T::VERSION;
@@ -18,6 +19,9 @@ impl<T: Encode> Encode for &T {
     const SLOTS: Slots = T::SLOTS;
     const ITEMS: Slots = T::ITEMS;
     const HANDWRITTEN: bool = T::HANDWRITTEN;
+    const MAX_BYTES: usize = T::MAX_BYTES;
+    const MAX_ITEMS: usize = T::MAX_ITEMS;
+    const MOST: Most = T::MOST;
     const SECRET: bool = T::SECRET;
     const BORROWS: bool = true;
     const SENT_ONLY: bool = true;
@@ -86,13 +90,13 @@ impl<T: Encode> Encode for &T {
 
     fn put_list(values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
         if const { T::BULK } {
-            return together(values, writer, T::put_list);
+            return put_copies(values, writer, T::put_list);
         }
         writer.rows(values)
     }
 
     fn put_flat(rows: usize, values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
-        together(values, writer, |values, writer| {
+        put_copies(values, writer, |values, writer| {
             T::put_flat(rows, values, writer)
         })
     }
@@ -106,7 +110,6 @@ impl<T: Encode> Encode for &T {
         values: &[Self; N],
         sink: &mut S,
     ) -> Result<(), PakError> {
-        // Only numbers do something else with an array of them.
         if const { !T::BULK || size_of::<T>() > 8 } {
             return sink.array(values);
         }
@@ -135,16 +138,10 @@ impl<T: Encode> Encode for &T {
 }
 impl<T: Encode> Sealed for &T {}
 impl<T: MaxLen> MaxLen for &T {
-    const UNIT: &'static str = T::UNIT;
-
-    #[inline]
-    fn max_len_count(&self) -> usize {
-        T::max_len_count(self)
-    }
+    const HELD: Held = T::HELD;
 }
 
-/// A list of numbers goes out as one piece of memory, so they have to sit next to each other first.
-fn together<T: Encode>(
+fn put_copies<T: Encode>(
     values: &[&T],
     writer: &mut Writer,
     put: impl FnOnce(&[T], &mut Writer) -> Result<(), PakError>,
@@ -160,28 +157,125 @@ fn together<T: Encode>(
     put(&copies, writer)
 }
 
-impl<T: Encode> Encode for &[T] {
-    const INLINE: usize = shared_size::<T>(16);
-    const SLOTS: Slots = Slots::LIST;
-    const BORROWS: bool = true;
-    const SENT_ONLY: bool = true;
+/// Encode either a borrowed or owned value. Decode always gives you `Cow::Owned`.
+impl<T: Encode + Clone> Encode for Cow<'_, T> {
+    type Bytes = T::Bytes;
+
+    const SHOWS: bool = T::SHOWS;
+    const INLINE: usize = if opaque_size::<Self>() > T::INLINE {
+        opaque_size::<Self>()
+    } else {
+        T::INLINE
+    };
+    const STACK: usize = T::STACK;
+    const SLOTS: Slots = T::SLOTS;
+    const MAX_BYTES: usize = T::MAX_BYTES;
+    const MAX_ITEMS: usize = T::MAX_ITEMS;
+    const MOST: Most = T::MOST.inside();
+    const SECRET: bool = T::SECRET;
+    const BORROWS: bool = T::BORROWS;
+    const SENT_ONLY: bool = T::SENT_ONLY;
+    const ALIGN: usize = T::ALIGN;
+    const DEFAULTS: &'static [(usize, usize)] = T::DEFAULTS;
+    const RESETS: &'static [(usize, usize)] = T::RESETS;
+    const SKIPS: bool = T::SKIPS;
+    const WAS: &'static [(usize, usize, &'static str)] = T::WAS;
 
     fn name() -> &'static str {
-        <Vec<T>>::name()
+        T::name()
     }
 
     fn wire_shape(shape: &mut impl Shape) {
-        <Vec<T>>::wire_shape(shape);
+        shape.alias::<T>();
+    }
+
+    fn open_shape(shape: &mut impl Shape) {
+        T::open_shape(shape);
     }
 
     fn columns(walk: &mut dyn Walk) {
-        walk.list(Group::list::<T>(slot::<T>()));
+        T::columns(walk);
+    }
+
+    fn own_defaults(defaults: &mut Defaults<'_>) -> Result<(), PakError> {
+        T::own_defaults(defaults)
     }
 
     #[inline]
     fn initial_capacity(&self) -> usize {
-        let bytes = self.len().saturating_mul(T::INLINE.min(8));
-        bytes.min(4096) + 4
+        T::initial_capacity(self)
+    }
+
+    #[inline]
+    fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
+        T::put_in(self, sink)
+    }
+
+    #[inline]
+    fn put_open<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
+        T::put_open(self, sink)
+    }
+
+    #[cfg(feature = "zeroize")]
+    fn wipe(&mut self, secret: bool) {
+        if let Cow::Owned(value) = self {
+            value.wipe(secret);
+        }
+    }
+
+    encode_data!();
+}
+impl<T: Pak + Clone> Pak for Cow<'_, T> {
+    fn parts(parts: &mut impl Parts) {
+        T::parts(parts);
+    }
+
+    fn defaults(defaults: &mut Defaults<'_>) -> Result<(), PakError> {
+        T::defaults(defaults)
+    }
+
+    fn try_field(at: (usize, usize), reader: &mut Reader<'_>) -> Result<(), Failed> {
+        T::try_field(at, reader)
+    }
+
+    #[inline]
+    fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
+        T::get_from(source).map(Cow::Owned)
+    }
+
+    #[inline]
+    fn get_open<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
+        T::get_open(source).map(Cow::Owned)
+    }
+
+    decode_data!();
+}
+
+impl<T: Encode> Encode for &[T] {
+    type Bytes = T::Bytes;
+
+    const SHOWS: bool = T::SHOWS;
+    const INLINE: usize = Vec::<T>::INLINE;
+    const SLOTS: Slots = Vec::<T>::SLOTS;
+    const MOST: Most = Vec::<T>::MOST;
+    const BORROWS: bool = true;
+    const SENT_ONLY: bool = true;
+
+    fn name() -> &'static str {
+        Vec::<T>::name()
+    }
+
+    fn wire_shape(shape: &mut impl Shape) {
+        Vec::<T>::wire_shape(shape);
+    }
+
+    fn columns(walk: &mut dyn Walk) {
+        Vec::<T>::columns(walk);
+    }
+
+    #[inline]
+    fn initial_capacity(&self) -> usize {
+        lists::initial_capacity::<T>(self.len())
     }
 
     #[inline]
@@ -189,12 +283,9 @@ impl<T: Encode> Encode for &[T] {
         sink.list::<T>(self, const { slot::<T>() })
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl<T: Encode> Sealed for &[T] {}
 impl<T: Encode> MaxLen for &[T] {
-    #[inline]
-    fn max_len_count(&self) -> usize {
-        self.len()
-    }
+    const HELD: Held = Vec::<T>::HELD;
 }

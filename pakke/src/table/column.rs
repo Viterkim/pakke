@@ -1,15 +1,14 @@
 use super::{
     BASE, BLOCK, FIVE, Kind, Lane, Mode, PATCH, STEP, THREE, Unit, length,
-    pack::{FIVES, THREES, is_width, load, read_raw},
-    plan::FEW,
+    pack::{FIVES, THREES, load, read_raw, round},
+    plan::MIN_PACK_ROWS,
 };
 use crate::{Encode, Fill, Guard, Number, PakError, PakReason, Reader, read_varint};
 use alloc::{boxed::Box, vec::Vec};
-use core::{array, mem};
+use core::array;
 #[cfg(feature = "zeroize")]
 use zeroize::Zeroize;
 
-/// Reads a list of numbers without going through rows.
 pub fn numbers<N: Number>(reader: &mut Reader<'_>, count: usize) -> Result<Vec<N>, PakError> {
     let mut column = Column::new(N::LIST, 0);
     column.open(reader, count)?;
@@ -41,7 +40,6 @@ pub fn fill_numbers<N: Number>(reader: &mut Reader<'_>, values: &mut [N]) -> Res
     column.numbers(values)
 }
 
-/// The same for a list of arrays.
 pub fn number_arrays<N: Number, const M: usize>(
     reader: &mut Reader<'_>,
     count: usize,
@@ -60,36 +58,24 @@ pub fn number_arrays<N: Number, const M: usize>(
     Ok(values)
 }
 
-/// The part of a column that hasn't been read.
 #[derive(Clone)]
 pub struct Column<'a> {
-    /// Goes on past the column, so the last ones have some room to be loaded from.
+    // Includes the bytes after this column so `load` can read 8 at a time.
     bytes: &'a [u8],
     pub kind: Kind,
     pub mode: Mode,
     pub width: u32,
     pub base: u64,
     pub step: u64,
-    /// The bits can go higher than the type does.
-    loose: bool,
-    /// Every number is the same and they're already there.
+    // Some bit patterns of this width are invalid.
+    check_range: bool,
+    // Largest allowed offset, or the largest value for steps and patches.
+    max_offset: u64,
+    // Constant columns reuse the first block.
     pub done: bool,
     pub unit: usize,
     pub patches: Option<Box<Patches<'a>>>,
 }
-
-/// The ones that didn't fit the bits.
-#[derive(Clone, Default)]
-pub struct Patches<'a> {
-    bytes: &'a [u8],
-    extra: u8,
-    /// Rows that haven't been read.
-    left: usize,
-    /// How many of those come before the next one of these.
-    ahead: usize,
-    missing: u64,
-}
-
 impl<'a> Column<'a> {
     pub fn new(kind: Kind, unit: usize) -> Self {
         Self {
@@ -99,7 +85,8 @@ impl<'a> Column<'a> {
             width: 0,
             base: 0,
             step: 0,
-            loose: false,
+            check_range: false,
+            max_offset: kind.span,
             done: false,
             unit,
             patches: None,
@@ -109,7 +96,7 @@ impl<'a> Column<'a> {
     pub fn open(&mut self, reader: &mut Reader<'a>, rows: usize) -> Result<(), PakError> {
         let kind = self.kind;
         let header = reader.byte()?;
-        let (mode, width, based) = match header {
+        let (mut mode, width, has_base) = match header {
             0..BASE => (Mode::Bits, header, false),
             BASE..STEP => (Mode::Bits, header - BASE, true),
             STEP..FIVE => (Mode::Steps, header - STEP, true),
@@ -119,48 +106,48 @@ impl<'a> Column<'a> {
         };
 
         let width = u32::from(width);
-        let most = 8 * u32::from(kind.bytes);
+        let lane_bits = 8 * u32::from(kind.bytes);
         let fits = match mode {
-            Mode::Bits => width < most || width == most && !based,
-            Mode::Steps => width < most,
-            Mode::Digits { .. } => most == 8,
-            Mode::Patched { extra: _ } => width < most,
+            Mode::Bits => width < lane_bits || width == lane_bits && !has_base,
+            Mode::Steps | Mode::Patched { .. } => width < lane_bits,
+            Mode::Digits { .. } => lane_bits == 8,
         };
-        if !fits || !is_width(width) {
+        if !fits || round(width) != width {
             return Err(PakError::invalid(
                 "a column can't start with this",
                 Some(header.into()),
             ));
         }
 
-        let base = match (based, kind.signed) {
+        let base = match (has_base, kind.signed) {
             (false, _) => 0,
             (true, false) => reader.unsigned()?,
             (true, true) => reader.signed()? as u64,
         };
-        let above = base.wrapping_sub(kind.lowest());
-        if above > kind.span {
+        let base_offset = base.wrapping_sub(kind.lowest());
+        if base_offset > kind.span {
             return Err(kind.refuse(base));
         }
 
-        let step = match mode {
-            Mode::Steps => reader.signed()?,
-            Mode::Bits | Mode::Digits { .. } | Mode::Patched { .. } => 0,
-        };
-        let unused = 64 - most;
-        if step << unused >> unused != step {
-            return Err(PakError::invalid("step out of range", Some(step as u64)));
-        }
-
-        let extra = match mode {
-            Mode::Patched { extra: _ } => reader.byte()?,
-            Mode::Bits | Mode::Steps | Mode::Digits { .. } => 0,
-        };
-        if extra >= 64 {
-            return Err(PakError::invalid(
-                "a patch can't have this many bits",
-                Some(extra.into()),
-            ));
+        let unused = 64 - lane_bits;
+        let mut step = 0;
+        match &mut mode {
+            Mode::Bits | Mode::Digits { .. } => {}
+            Mode::Steps => {
+                step = reader.signed()?;
+                if step << unused >> unused != step {
+                    return Err(PakError::invalid("step out of range", Some(step as u64)));
+                }
+            }
+            Mode::Patched { extra } => {
+                *extra = reader.byte()?;
+                if *extra >= 64 {
+                    return Err(PakError::invalid(
+                        "a patch can't have this many bits",
+                        Some((*extra).into()),
+                    ));
+                }
+            }
         }
 
         let bytes = reader.rest;
@@ -172,29 +159,36 @@ impl<'a> Column<'a> {
                 let spare = if used == 0 { 0 } else { last >> used };
                 (u64::MAX.checked_shr(64 - width).unwrap_or(0), spare)
             }
-            Mode::Digits { radix, each: _ } => (u64::from(radix) - 1, 0),
+            Mode::Digits { radix, .. } => (u64::from(radix) - 1, 0),
         };
         if spare != 0 {
             return Err(PakError::invalid("unused bits aren't zero", None));
         }
 
-        let whole = kind.span == u64::MAX >> unused;
-        self.loose = match mode {
-            Mode::Bits | Mode::Digits { .. } => !whole && kind.span - above < highest,
-            Mode::Steps | Mode::Patched { .. } => !whole,
+        let restricted = kind.span != u64::MAX >> unused;
+        (self.max_offset, self.check_range) = match mode {
+            // Steps and patches wrap around to represent negative numbers.
+            Mode::Steps | Mode::Patched { .. } => (kind.span, restricted),
+            Mode::Bits if width == lane_bits => (kind.span, restricted),
+            Mode::Bits | Mode::Digits { .. } => {
+                let max_offset = kind.span - base_offset;
+                (max_offset, max_offset < highest)
+            }
         };
+
         self.bytes = bytes;
         self.mode = mode;
         self.width = width;
         self.base = base.wrapping_sub(step as u64);
         self.step = step as u64;
 
-        if let Mode::Patched { extra: _ } = mode {
+        if let Mode::Patched { extra } = mode {
             let mut patches = Patches {
                 bytes: reader.slice()?,
                 extra,
-                left: rows,
-                ..Patches::default()
+                remaining_rows: rows,
+                row: 0,
+                high_bits: 0,
             };
             patches.next(0)?;
             self.patches = Some(Box::new(patches));
@@ -202,13 +196,21 @@ impl<'a> Column<'a> {
         Ok(())
     }
 
-    /// All of its bytes, when nothing is packed.
     fn raw(&self, count: usize) -> Option<&'a [u8]> {
         let raw = self.mode == Mode::Bits && self.width == 8 * u32::from(self.kind.bytes);
         if !raw {
             return None;
         }
         self.bytes.get(..count.checked_mul(self.kind.units())?)
+    }
+
+    pub fn take_raw(&mut self, rows: usize) -> Option<&'a [u8]> {
+        if rows == 0 || self.kind.bytes != 1 || self.check_range {
+            return None;
+        }
+        let bytes = self.raw(rows)?;
+        self.bytes = &self.bytes[rows..];
+        Some(bytes)
     }
 
     fn single_bits(&self, count: usize) -> Option<&'a [u8]> {
@@ -218,7 +220,6 @@ impl<'a> Column<'a> {
         self.bytes.get(..count.div_ceil(8))
     }
 
-    /// The next rows, 64 unless they're the last.
     pub fn block(&mut self, units: &mut [Unit], rows: usize) -> Result<(), PakError> {
         match self.kind.bytes {
             1 => self.fill::<u8>(&mut bytemuck::cast_slice_mut(units)[..rows]),
@@ -249,7 +250,7 @@ impl<'a> Column<'a> {
         Ok(())
     }
 
-    /// The next ones, that has to be a multiple of 64 unless they're the last.
+    /// Pass a multiple of 64 values except on the last call.
     #[inline(never)]
     pub fn fill<L: Lane>(&mut self, values: &mut [L]) -> Result<(), PakError> {
         let base = L::narrow(self.base);
@@ -279,15 +280,19 @@ impl<'a> Column<'a> {
             }
         }
 
-        if !self.loose {
+        if !self.check_range {
             return Ok(());
         }
+        let from = match self.mode {
+            Mode::Bits | Mode::Digits { .. } => self.base,
+            Mode::Steps | Mode::Patched { .. } => 0,
+        };
         let mut highest = L::ZERO;
         for value in values {
-            highest = highest.max(*value);
+            highest = highest.max(value.minus(L::narrow(from)));
         }
-        if highest.wide() > self.kind.span {
-            return Err(self.kind.refuse(highest.wide()));
+        if highest.wide() > self.max_offset {
+            return Err(self.kind.refuse(from.wrapping_add(highest.wide())));
         }
         Ok(())
     }
@@ -298,7 +303,7 @@ impl<'a> Column<'a> {
         match self.width {
             0 => values.fill(base),
             _ if self.width == L::BITS && base == L::ZERO => read_raw(self.bytes, values),
-            _ if values.len() < FEW => read_few(self.bytes, self.width, values, base),
+            _ if values.len() < MIN_PACK_ROWS => read_scalar(self.bytes, self.width, values, base),
             1..=8 => unpack::<L, u8>(self.bytes, self.width, values, base),
             9..=16 if L::BITS > 8 => unpack::<L, u16>(self.bytes, self.width, values, base),
             17..=32 if L::BITS > 16 => unpack::<L, u32>(self.bytes, self.width, values, base),
@@ -317,11 +322,7 @@ impl<'a> Column<'a> {
     ) -> Result<(), PakError> {
         for values in values.chunks_mut(BLOCK) {
             let used = values.len().div_ceil(EACH);
-            let (bytes, rest) = self
-                .bytes
-                .split_at_checked(used)
-                .ok_or(PakReason::Truncated)?;
-            self.bytes = rest;
+            let bytes = self.bytes.split_off(..used).ok_or(PakReason::Truncated)?;
 
             let mut digits = [0; BLOCK + 8];
             for (digits, &byte) in digits.as_chunks_mut().0.iter_mut().zip(bytes) {
@@ -343,28 +344,26 @@ impl<'a> Column<'a> {
         Ok(())
     }
 
-    fn blocks(&self, rows: usize, mut each: impl FnMut(&[u32])) -> Result<(), PakError> {
+    fn blocks(&self, mut rows: usize, mut each: impl FnMut(&[u32])) -> Result<(), PakError> {
         let mut column = self.clone();
         let mut values = [0; BLOCK];
-        let mut left = rows;
 
-        while left > 0 {
-            let now = left.min(BLOCK);
-            left -= now;
+        while rows > 0 {
+            let count = rows.min(BLOCK);
+            rows -= count;
 
             if self.kind.bytes == 1 {
                 let mut bytes = [0_u8; BLOCK];
-                column.fill(&mut bytes[..now])?;
+                column.fill(&mut bytes[..count])?;
                 values = bytes.map(u32::from);
             } else {
-                column.fill(&mut values[..now])?;
+                column.fill(&mut values[..count])?;
             }
-            each(&values[..now]);
+            each(&values[..count]);
         }
         Ok(())
     }
 
-    /// Adds up all the numbers, for lengths.
     pub fn sum(&self, rows: usize) -> Result<usize, PakError> {
         let mut sum = 0_u64;
         if self.width == 0 && self.mode == Mode::Bits {
@@ -379,7 +378,6 @@ impl<'a> Column<'a> {
         length(sum)
     }
 
-    /// How many rows have each tag.
     pub fn count(&self, rows: usize, counts: &mut [usize]) -> Result<(), PakError> {
         if self.width == 0 && self.mode == Mode::Bits {
             if let Some(count) = counts.get_mut(self.base as usize) {
@@ -403,46 +401,57 @@ impl<'a> Column<'a> {
     }
 }
 
+#[derive(Clone)]
+pub struct Patches<'a> {
+    bytes: &'a [u8],
+    extra: u8,
+    remaining_rows: usize,
+    row: usize,
+    high_bits: u64,
+}
 impl Patches<'_> {
-    /// How many rows aren't done yet, for explain.
     #[cfg(feature = "std")]
     pub fn count(&self) -> usize {
-        let later = self.bytes.iter().filter(|&&byte| byte < 0x80).count();
-        later + usize::from(self.ahead != usize::MAX)
+        let remaining = self.bytes.iter().filter(|&&byte| byte < 0x80).count();
+        remaining + usize::from(self.row != usize::MAX)
     }
 
     #[cfg_attr(fast, inline(always))]
     fn apply<L: Lane>(&mut self, values: &mut [L], width: u32) -> Result<(), PakError> {
-        while let Some(value) = values.get_mut(self.ahead) {
-            // With no bits at all every row starts out as the usual number, so those get flipped.
+        while let Some(value) = values.get_mut(self.row) {
+            if self.high_bits > L::MAX.wide() >> width {
+                return Err(PakError::invalid("number out of range", None));
+            }
+
+            // Width 0 stores the XOR with the base, see `patch_bits` in plan.rs.
             *value = if width == 0 {
-                value.flip(L::narrow(self.missing))
+                value.flip(L::narrow(self.high_bits))
             } else {
-                value.plus(L::narrow(self.missing << width))
+                value.plus(L::narrow(self.high_bits << width))
             };
-            self.next(self.ahead + 1)?;
+            self.next(self.row + 1)?;
         }
 
-        self.ahead -= values.len();
-        self.left -= values.len();
+        self.row -= values.len();
+        self.remaining_rows -= values.len();
         Ok(())
     }
 
     fn next(&mut self, from: usize) -> Result<(), PakError> {
         if self.bytes.is_empty() {
-            self.ahead = usize::MAX;
+            self.row = usize::MAX;
             return Ok(());
         }
 
         let patch = read_varint(&mut self.bytes)?;
         let skipped = usize::try_from(patch >> self.extra).unwrap_or(usize::MAX);
-        self.missing = (patch & !(u64::MAX << self.extra)) + 1;
-        self.ahead = from.saturating_add(skipped);
+        self.high_bits = (patch & !(u64::MAX << self.extra)) + 1;
+        self.row = from.saturating_add(skipped);
 
-        if self.ahead >= self.left {
+        if self.row >= self.remaining_rows {
             return Err(PakError::invalid(
                 "a patch for a row that isn't there",
-                Some(self.ahead as u64),
+                Some(self.row as u64),
             ));
         }
         Ok(())
@@ -451,13 +460,12 @@ impl Patches<'_> {
 #[cfg(feature = "zeroize")]
 impl Drop for Patches<'_> {
     fn drop(&mut self) {
-        self.missing.zeroize();
+        self.high_bits.zeroize();
     }
 }
 
-/// What's in each byte, so nobody has to divide.
-fn read_few<L: Lane>(bytes: &[u8], width: u32, values: &mut [L], base: L) {
-    let mut end = [0; FEW * 8];
+fn read_scalar<L: Lane>(bytes: &[u8], width: u32, values: &mut [L], base: L) {
+    let mut end = [0; MIN_PACK_ROWS * 8];
     let used = (values.len() * width as usize).div_ceil(8);
     let mut bytes = bytes;
     if bytes.len() < used + 8 {
@@ -476,22 +484,18 @@ fn read_few<L: Lane>(bytes: &[u8], width: u32, values: &mut [L], base: L) {
 }
 
 #[inline(never)]
-fn unpack<L: Lane, S: Lane>(bytes: &[u8], width: u32, values: &mut [L], base: L) {
-    let mut bytes = bytes;
-    let mut values = values;
-
+fn unpack<L: Lane, S: Lane>(mut bytes: &[u8], width: u32, mut values: &mut [L], base: L) {
     if S::BITS == L::BITS {
-        let full = values.len() / 8 * 8;
-        let (now, later) = mem::take(&mut values).split_at_mut(full);
+        let (groups, rest) = values.as_chunks_mut::<8>();
         S::unpack(
             bytes,
             width,
             S::narrow(base.wide()),
-            bytemuck::cast_slice_mut::<L, S>(now).as_chunks_mut().0,
+            bytemuck::cast_slice_mut(groups),
         );
 
-        bytes = &bytes[full / 8 * width as usize..];
-        values = later;
+        bytes = &bytes[groups.len() * width as usize..];
+        values = rest;
     }
 
     let (blocks, last) = values.as_chunks_mut::<BLOCK>();

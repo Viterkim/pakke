@@ -1,11 +1,11 @@
 use crate::{
     MAX_DEPTH, Number as _, PakError, PakReason, Slots,
-    shape::{FORMAT, last_names},
+    shape::{ALIAS, FORMAT, LIKE, MAX_ITEMS, MAX_LEN, last_names},
     table::{ARRAY_COLUMNS, Kind},
     types::Budget,
 };
 use alloc::{
-    borrow::{Cow, ToOwned},
+    borrow::ToOwned,
     collections::{BTreeMap, BTreeSet},
     format,
     string::String,
@@ -14,26 +14,25 @@ use alloc::{
 };
 use core::mem;
 
-/// What a line counts for, with the list its parent keeps it in.
 const NODE_MEMORY: usize = 256;
 
-/// A type the way [`shape`](crate::shape()) writes it. The types in it are indexes, so it can hold itself.
+// `Vec<Option<Box<Next>>>` is four levels in a shape and two in a message.
+const MAX_SHAPE_DEPTH: usize = 2 * MAX_DEPTH;
+
+#[derive(Clone)]
 pub struct Node<'t> {
     pub form: Form,
     pub label: &'t str,
-    /// How many bytes or values fit, from a `max_len` or an array it sits in.
-    pub max: usize,
-    /// Everything that isn't an enum has only one of these.
+    // For structs and enums this limits the whole message in bytes.
+    pub max_len: usize,
+    pub max_items: usize,
+    pub is_alias: bool,
     pub variants: Vec<Variant<'t>>,
-    /// The columns a row of it has, `None` before we counted them.
     pub columns: Option<usize>,
-    /// What a value takes in memory at the very least, the shape doesn't say how much it really is.
     pub size: Option<usize>,
-    /// Arrays of nothing but bytes or floats, a list of them is one long column.
     pub flat: bool,
 }
 impl Node<'_> {
-    /// The texts are only for making the plan, and that stays around longer than they do.
     pub fn without_text(self) -> Node<'static> {
         let variants = self.variants.into_iter().map(|variant| Variant {
             name: "",
@@ -50,114 +49,134 @@ impl Node<'_> {
         }
     }
 
-    /// An array of these goes in words.
     pub fn is_byte(&self) -> bool {
-        self.form
-            == Form::Number(Number {
-                what: What::Unsigned,
-                bits: 8,
-                nonzero: false,
-            })
+        let byte = Number {
+            what: What::Unsigned,
+            bits: 8,
+            nonzero: false,
+        };
+        self.form == Form::Number(byte) && !self.is_alias
     }
 
-    /// Its items are in the value and not behind a pointer.
     pub fn is_inline(&self) -> bool {
         self.label.starts_with("ArrayVec<") || self.label.starts_with("ArrayString<")
+    }
+
+    pub fn has_length(&self) -> bool {
+        match self.form {
+            Form::Text | Form::List | Form::Set | Form::Map => true,
+            Form::Number(_)
+            | Form::Bytes(_)
+            | Form::Struct
+            | Form::Enum
+            | Form::Boxed
+            | Form::Array(_)
+            | Form::Secret
+            | Form::Handwritten => false,
+        }
     }
 
     pub fn is_option(&self) -> bool {
         self.label == "Option"
     }
 
-    /// A list of these is one long column, everything else starts a new table every so many rows.
-    pub fn is_long(&self) -> bool {
+    pub fn single_chunk(&self) -> bool {
         match self.form {
-            Form::Number(number) => number.bits <= 64,
+            Form::Number(number) => number.bits <= 64 && !self.is_alias,
             _ => self.flat,
         }
     }
 
-    /// Option and Result have their own variants, so an enum with the same names is another type.
     pub fn is_named(&self) -> bool {
         self.label.starts_with("struct ") || self.label.starts_with("enum ")
     }
 
-    /// How an error says what it is.
-    pub fn what(&self) -> String {
-        let label = self.label;
-        match self.form {
-            Form::Array(count) => format!("an array of {count}"),
-            Form::Struct if label == "()" => "nothing".to_owned(),
-            Form::List => "a list".to_owned(),
-            Form::Set => "a set".to_owned(),
-            Form::Map => "a map".to_owned(),
-            Form::Struct if label == "tuple" => "a tuple".to_owned(),
-            Form::Struct | Form::Enum if self.is_yours() => format!("the {label}"),
-            Form::Struct | Form::Enum if self.is_named() => {
-                let whose = label.split_once(' ').map_or(label, |(_, name)| name);
-                let whose = whose.split("::").next().unwrap_or(whose);
-                format!("the {} from {whose}", self.name())
-            }
-            Form::Handwritten => format!("the handwritten {label}"),
-            Form::Number(_)
-            | Form::Text
-            | Form::Bytes(_)
-            | Form::Struct
-            | Form::Enum
-            | Form::Boxed
-            | Form::Secret => match label.starts_with(['f', 'i', 'A', 'I', 'O']) {
-                true => format!("an {label}"),
-                false => format!("a {label}"),
-            },
-        }
-    }
-
-    /// What you call it, for a struct or an enum.
     pub fn name(&self) -> &str {
         let name = self.label.strip_prefix("struct ");
         let name = name.or_else(|| self.label.strip_prefix("enum "));
         name_of(name.unwrap_or(self.label))
     }
 
-    /// The `Channel` in an `Id<Channel>`, none of its bytes say that.
-    pub fn of(&self) -> &str {
-        self.label.split_once('<').map_or("", |(_, of)| of)
+    pub fn type_args(&self) -> &str {
+        self.label.split_once('<').map_or("", |(_, args)| args)
     }
 
-    /// A struct or an enum with a derive. The ones we wrote say whose they are, like `std::Range`.
-    pub fn is_yours(&self) -> bool {
+    // Only builtins like `std::Range` keep the module path here.
+    pub fn is_derived(&self) -> bool {
         let name = self.label.split('<').next().unwrap_or_default();
         self.is_named() && !name.contains("::")
     }
 
-    /// The parts of anything that isn't an enum.
+    pub fn can_name_tuple(&self, tuple: &Self) -> bool {
+        tuple.label == "tuple"
+            && self.form == Form::Struct
+            && self.is_derived()
+            && !tuple.parts().is_empty()
+            && tuple.parts().iter().all(Part::is_positional)
+            && !self.parts().is_empty()
+            && self.parts().iter().all(|part| !part.is_positional())
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        match self.form {
+            Form::Enum => self.variants.iter().map(|variant| variant.name).collect(),
+            _ => self.parts().iter().map(|part| part.name).collect(),
+        }
+    }
+
     pub fn parts(&self) -> &[Part<'_>] {
         match self.variants.as_slice() {
             [only] => &only.parts,
             _ => &[],
         }
     }
+}
 
-    /// Never any bytes, however many of them there are.
-    pub fn is_nothing(&self) -> bool {
-        self.columns == Some(0)
+pub fn written(nodes: &[Node<'_>], index: usize) -> String {
+    let node = &nodes[index];
+    let parts = node.variants.iter().flat_map(|variant| &variant.parts);
+    let parts = || {
+        let parts: Vec<_> = parts.map(|part| written(nodes, part.node)).collect();
+        parts.join(", ")
+    };
+    match node.form {
+        Form::Array(count) => format!("[{}; {count}]", parts()),
+        Form::Struct if node.label == "tuple" && node.parts().len() == 1 => {
+            format!("({},)", parts())
+        }
+        Form::Struct if node.label == "tuple" => format!("({})", parts()),
+        Form::List if node.is_inline() => node.label.replacen('_', &parts(), 1),
+        Form::Boxed | Form::List => format!("{}<{}>", node.label, parts()),
+        Form::Set => format!("set<{}>", parts()),
+        Form::Map => format!("map<{}>", parts()),
+        Form::Enum if matches!(node.label, "Option" | "Result") => {
+            format!("{}<{}>", node.label, parts())
+        }
+        Form::Struct | Form::Enum if node.is_named() => {
+            let name = node.label.split_once(' ');
+            name.map_or(node.label, |(_, name)| name).to_owned()
+        }
+        Form::Secret => "a secret".to_owned(),
+        Form::Handwritten => format!("the handwritten {}", node.label),
+        Form::Number(_) | Form::Text | Form::Bytes(_) | Form::Struct | Form::Enum => {
+            node.label.to_owned()
+        }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Variant<'t> {
     pub name: &'t str,
     pub parts: Vec<Part<'t>>,
 }
 
+#[derive(Clone)]
 pub struct Part<'t> {
-    /// Empty for what's in a list, a Box, an Option or a Result.
     pub name: &'t str,
     pub node: usize,
 }
 impl Part<'_> {
-    /// It has no name and this is only where it stands.
-    pub fn is_place(&self) -> bool {
+    pub fn is_positional(&self) -> bool {
         !self.name.is_empty() && self.name.bytes().all(|byte| byte.is_ascii_digit())
     }
 }
@@ -166,7 +185,6 @@ impl Part<'_> {
 pub enum Form {
     Number(Number),
     Text,
-    /// A Uuid or an IP address.
     Bytes(usize),
     Struct,
     Enum,
@@ -215,7 +233,6 @@ impl Number {
         })
     }
 
-    /// Whether every number of this type is also one of the other.
     pub fn fits(self, into: Self) -> bool {
         let bits = match (self.what, into.what) {
             (What::Unsigned, What::Signed) => self.bits < into.bits,
@@ -224,7 +241,6 @@ impl Number {
         bits && (self.nonzero || !into.nonzero)
     }
 
-    /// For one that goes in a single column.
     pub fn kind(self) -> Kind {
         let bytes = (self.bits / 8) as u8;
         match self.what {
@@ -246,7 +262,7 @@ pub enum What {
     Char,
 }
 
-// The shape doesn't say what's in these.
+// The shape stores just the name for these two.
 const IP_ADDR: &str = "\
 enum IpAddr
 IpAddr::V4
@@ -268,26 +284,30 @@ SocketAddr::V6.0.flowinfo: u32
 SocketAddr::V6.0.scope_id: u32
 ";
 
-/// The type that wrote this text comes first. It's from a file, so it can say anything.
 pub fn parse<'t>(text: &'t str, budget: &Budget) -> Result<Vec<Node<'t>>, PakError> {
+    parse_with(text, Some(budget))
+}
+
+pub fn parse_current(text: &str) -> Result<Vec<Node<'_>>, PakError> {
+    parse_with(text, None)
+}
+
+fn parse_with<'t>(text: &'t str, budget: Option<&Budget>) -> Result<Vec<Node<'t>>, PakError> {
     let mut lines = Lines {
         rest: text,
         line: 0,
         nodes: Vec::new(),
         active: Vec::new(),
+        written: BTreeMap::new(),
         depth: 0,
+        deepest: 0,
         budget,
     };
 
     let format = lines.advance().strip_prefix("format ");
     match format.and_then(|format| format.parse::<usize>().ok()) {
         Some(FORMAT) => {}
-        Some(other) => {
-            return Err(PakError::invalid(
-                "this shape is from a pakke with another format",
-                Some(other as u64),
-            ));
-        }
+        Some(format) => return Err(PakReason::OtherFormat { format }.into()),
         None => return Err(wrong(1)),
     }
 
@@ -307,15 +327,20 @@ fn wrong(line: u64) -> PakError {
     PakError::invalid("the shape stops making sense at this line", Some(line))
 }
 
+struct Written {
+    node: usize,
+    levels: usize,
+}
+
 struct Lines<'t, 'b> {
     rest: &'t str,
-    /// The one we just read, starting at 1.
     line: u64,
     nodes: Vec<Node<'t>>,
-    /// The structs, enums and secrets we're in with their path, that's what `recursive` points at.
     active: Vec<(&'t str, usize)>,
+    written: BTreeMap<&'t str, Written>,
     depth: usize,
-    budget: &'b Budget,
+    deepest: usize,
+    budget: Option<&'b Budget>,
 }
 impl<'t> Lines<'t, '_> {
     fn peek(&self) -> (&'t str, &'t str) {
@@ -331,25 +356,34 @@ impl<'t> Lines<'t, '_> {
     }
 
     fn ty(&mut self, path: &'t str, label: &'t str) -> Result<usize, PakError> {
-        self.budget.charge(NODE_MEMORY)?;
-        if self.depth == MAX_DEPTH {
-            return Err(PakReason::TooDeep { max: MAX_DEPTH }.into());
+        self.charge(NODE_MEMORY)?;
+        self.check_depth(1)?;
+
+        if let Some(path) = label.strip_prefix(LIKE) {
+            let Some(same) = self.written.get(path) else {
+                return Err(wrong(self.line));
+            };
+            let (node, levels) = (same.node, same.levels);
+            self.check_depth(levels)?;
+            return Ok(node);
         }
 
-        let (label, max) = match label.rsplit_once(" max_len = ") {
-            Some((label, max)) => (label, Some(max)),
-            None => (label, None),
+        let (label, items) = cut(label, MAX_ITEMS);
+        let (label, max_len) = cut(label, MAX_LEN);
+        let (label, is_alias) = match label.strip_prefix(ALIAS) {
+            Some(label) => (label, true),
+            None => (label, false),
         };
-        let mut most = usize::MAX;
-        for max in capacity(label).into_iter().chain(max) {
-            let max = max.parse::<u64>().map_err(|_| wrong(self.line))?;
-            most = most.min(usize::try_from(max).unwrap_or(usize::MAX));
-        }
+
+        let max_len = self.limit(capacity(label).into_iter().chain(max_len))?;
+        let max_items = self.limit(items.into_iter())?;
         let index = self.nodes.len();
         self.nodes.push(Node {
             form: Form::Struct,
             label,
-            max: most,
+            max_len,
+            max_items,
+            is_alias,
             variants: Vec::new(),
             columns: None,
             size: None,
@@ -363,6 +397,32 @@ impl<'t> Lines<'t, '_> {
         self.nodes[index].form = form;
         self.nodes[index].variants = variants;
         Ok(index)
+    }
+
+    fn charge(&self, memory: usize) -> Result<(), PakError> {
+        self.budget.map_or(Ok(()), |budget| budget.charge(memory))
+    }
+
+    // A chain of `like` references can exceed the depth limit even in a short file.
+    fn check_depth(&mut self, levels: usize) -> Result<(), PakError> {
+        let depth = self.depth + levels;
+        if depth > MAX_SHAPE_DEPTH {
+            return Err(PakReason::TooDeep {
+                max: MAX_SHAPE_DEPTH,
+            }
+            .into());
+        }
+        self.deepest = self.deepest.max(depth);
+        Ok(())
+    }
+
+    fn limit<'l>(&self, limits: impl Iterator<Item = &'l str>) -> Result<usize, PakError> {
+        let mut limit = usize::MAX;
+        for max in limits {
+            let max = max.parse::<u64>().map_err(|_| wrong(self.line))?;
+            limit = limit.min(usize::try_from(max).unwrap_or(usize::MAX));
+        }
+        Ok(limit)
     }
 
     fn inside(
@@ -429,7 +489,20 @@ impl<'t> Lines<'t, '_> {
                 if let Some((kind, name)) = label.split_once(' ')
                     && matches!(kind, "struct" | "enum")
                 {
-                    return self.record(index, path, kind, name);
+                    // Both an empty path and a tuple index restart at the first named type.
+                    let path = match path.bytes().all(|byte| byte.is_ascii_digit()) {
+                        true => name_of(name),
+                        false => path,
+                    };
+                    let outside = mem::replace(&mut self.deepest, self.depth);
+                    let record = self.record(index, path, kind)?;
+                    let same = Written {
+                        node: index,
+                        levels: self.deepest + 1 - self.depth,
+                    };
+                    self.deepest = self.deepest.max(outside);
+                    self.written.insert(path, same);
+                    return Ok(record);
                 }
 
                 let length = label.strip_prefix("[_; ").and_then(|s| s.strip_suffix(']'));
@@ -443,7 +516,6 @@ impl<'t> Lines<'t, '_> {
         Ok((form, vec![self.wrapped(path, "item")?]))
     }
 
-    /// Goes through one of our own texts and then back to where we were.
     fn known(
         &mut self,
         index: usize,
@@ -451,9 +523,12 @@ impl<'t> Lines<'t, '_> {
     ) -> Result<(Form, Vec<Variant<'t>>), PakError> {
         let rest = mem::replace(&mut self.rest, text);
         let line = self.line;
+        // Avoid name clashes if the file also has its own `IpAddr`.
+        let written = mem::take(&mut self.written);
         let label = self.advance();
         let known = self.inside(index, "", label)?;
 
+        self.written = written;
         self.rest = rest;
         self.line = line;
         Ok(known)
@@ -464,13 +539,7 @@ impl<'t> Lines<'t, '_> {
         index: usize,
         path: &'t str,
         kind: &str,
-        name: &'t str,
     ) -> Result<(Form, Vec<Variant<'t>>), PakError> {
-        // The path starts over at the first name there is.
-        let path = match path.bytes().all(|byte| byte.is_ascii_digit()) {
-            true => name_of(name),
-            false => path,
-        };
         self.active.push((path, index));
 
         let mut variants = Vec::new();
@@ -491,7 +560,7 @@ impl<'t> Lines<'t, '_> {
                     if !names.insert(variant) {
                         return Err(wrong(self.line));
                     }
-                    self.budget.charge(size_of::<Variant<'_>>())?;
+                    self.charge(size_of::<Variant<'_>>())?;
                     let fields = self.fields(line)?;
                     variants.push(Variant {
                         name: variant,
@@ -506,7 +575,6 @@ impl<'t> Lines<'t, '_> {
         Ok((form, variants))
     }
 
-    /// Every line that goes one name further than `parent`.
     fn fields(&mut self, parent: &str) -> Result<Variant<'t>, PakError> {
         let mut parts = Vec::new();
         let mut names = BTreeSet::new();
@@ -523,7 +591,6 @@ impl<'t> Lines<'t, '_> {
         Ok(Variant { name: "", parts })
     }
 
-    /// The one thing in a list, a Box or a variant that has no names for it.
     fn wrapped(&mut self, parent: &str, name: &'t str) -> Result<Variant<'t>, PakError> {
         let line = self.line + 1;
         match self.part(parent)? {
@@ -565,55 +632,6 @@ impl<'t> Lines<'t, '_> {
     }
 }
 
-/// The lines of both, equal when they say the same. A handwritten type can be in another module by now, so its path
-/// only counts as far as it has to, see [`MOVED`].
-fn keys<'t>(old: &'t str, new: &'t str) -> [Vec<Cow<'t, str>>; 2] {
-    let is_handwritten = |line: &&str| line.contains(" VERSION = ");
-    let names = [old, new].map(|shape| {
-        let mut names = MOVED.map(|_| BTreeMap::<_, BTreeSet<_>>::new());
-        for line in shape.lines().filter(is_handwritten) {
-            let (_, label) = split(line);
-            for (short, names) in MOVED.iter().zip(&mut names) {
-                names.entry(short(label)).or_default().insert(label);
-            }
-        }
-        names
-    });
-
-    let key = |line| {
-        let (path, label) = split(line);
-        let mut keys = MOVED.iter().map(|short| short(label)).enumerate();
-        let key = keys.find(|(way, key)| {
-            let labels = names.iter().map(|names| names[*way].get(key));
-            labels.flatten().filter(|labels| labels.len() == 1).count() == names.len()
-        });
-        key.map(|(_, key)| format!("{path}: {key}"))
-    };
-    [old, new].map(|shape| {
-        let lines = shape.lines().map(|line| {
-            let key = Some(line).filter(is_handwritten).and_then(key);
-            key.map_or(Cow::Borrowed(line), Cow::Owned)
-        });
-        lines.collect()
-    })
-}
-
-fn split(line: &str) -> (&str, &str) {
-    line.rsplit_once(": ").unwrap_or(("", line))
-}
-
-pub fn is_same(old: &str, new: &str) -> bool {
-    // An old one can come from a stranger and have millions of lines.
-    if old == new || old.lines().count() != new.lines().count() {
-        return old == new;
-    }
-
-    let [old, new] = keys(old, new);
-    old == new
-}
-
-/// What's still the same after a handwritten type moved to another module, and after its crate got another name.
-/// Only when there's one of those. With two of the same last name one of them can have taken the place of the other.
 pub const MOVED: [fn(&str) -> String; 2] = [last_names, without_crates];
 
 fn without_crates(label: &str) -> String {
@@ -624,36 +642,43 @@ fn without_crates(label: &str) -> String {
         .collect()
 }
 
-/// Only the `Range` in `std::Range`, or the `Id` in `Id<Channel>`.
 fn name_of(name: &str) -> &str {
     let name = name.split('<').next().unwrap_or(name);
     name.rsplit(':').next().unwrap_or(name)
 }
 
-/// `ArrayVec<_, 4>` and `ArrayString<4>` say it themselves.
+fn cut<'t>(label: &'t str, limit: &str) -> (&'t str, Option<&'t str>) {
+    match label.rsplit_once(limit) {
+        Some((label, max)) => (label, Some(max)),
+        None => (label, None),
+    }
+}
+
 fn capacity(label: &str) -> Option<&str> {
     let inside = label.strip_prefix("ArrayVec<_, ");
     let inside = inside.or_else(|| label.strip_prefix("ArrayString<"))?;
     Some(inside.strip_suffix('>').unwrap_or_default())
 }
 
-/// Counts the columns once every type is there, one can hold another that isn't finished.
 fn measure(nodes: &mut [Node<'_>]) -> Result<(), PakError> {
     for index in (0..nodes.len()).rev() {
         columns(nodes, index, 0)?;
     }
-    // From the top, so every type is done before one inside it points back at it.
+    // Measure parents first so a recursive field can refer back to its parent.
     for index in 0..nodes.len() {
-        size(nodes, index);
+        size(nodes, index, 0)?;
     }
     Ok(())
 }
 
-fn size(nodes: &mut [Node<'_>], index: usize) -> usize {
+fn size(nodes: &mut [Node<'_>], index: usize, depth: usize) -> Result<usize, PakError> {
     if let Some(size) = nodes[index].size {
-        return size;
+        return Ok(size);
     }
-    // One that holds itself gets here again.
+    // A secret can refer back to its parent, making the nesting deeper than the text.
+    if depth > 4 * MAX_DEPTH {
+        return Err(PakReason::TooDeep { max: MAX_DEPTH }.into());
+    }
     nodes[index].size = Some(0);
 
     let size = match nodes[index].form {
@@ -662,13 +687,13 @@ fn size(nodes: &mut [Node<'_>], index: usize) -> usize {
         Form::Boxed => 4,
         Form::Text | Form::List | Form::Set | Form::Map => 8,
         Form::Handwritten => 0,
-        // What's in a variant gets paid by the rows that are one.
+        // `charge_variant` counts the fields of the selected variant.
         Form::Enum => 1,
         Form::Struct | Form::Secret | Form::Array(_) => {
             let mut sum = 0usize;
             for part in 0..nodes[index].parts().len() {
                 let part = nodes[index].parts()[part].node;
-                sum = sum.saturating_add(size(nodes, part));
+                sum = sum.saturating_add(size(nodes, part, depth + 1)?);
             }
             match nodes[index].form {
                 Form::Array(count) => sum.saturating_mul(count),
@@ -678,14 +703,13 @@ fn size(nodes: &mut [Node<'_>], index: usize) -> usize {
     };
 
     nodes[index].size = Some(size);
-    size
+    Ok(size)
 }
 
 fn columns(nodes: &mut [Node<'_>], index: usize, depth: usize) -> Result<usize, PakError> {
     if let Some(columns) = nodes[index].columns {
         return Ok(columns);
     }
-    // Only one that holds itself without a list or a Box in between gets this far.
     if depth > 4 * MAX_DEPTH {
         return Err(PakReason::TooDeep { max: MAX_DEPTH }.into());
     }
@@ -730,6 +754,6 @@ fn columns(nodes: &mut [Node<'_>], index: usize, depth: usize) -> Result<usize, 
     };
 
     nodes[index].columns = Some(columns);
-    nodes[index].flat = flat;
+    nodes[index].flat = flat && !nodes[index].is_alias;
     Ok(columns)
 }

@@ -1,56 +1,41 @@
 use super::{
-    Encode, Failed, Pak, PakError, PakReason, Parts, Piece, Reader, Shape, Sink, Source, Wipe,
-    Writer, allowed, length_of,
+    Encode, Failed, Held, MaxLen, Most, Pak, PakError, PakReason, PakSecretBytes, Parts, Piece,
+    Reader, Shape, Sink, Source, Wipe, Writer, file::has_secret, sealed::Sealed,
 };
 use core::mem;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct Secret<T> {
     value: T,
     zeroize: fn(&mut T),
 }
 impl<T: Encode> Secret<T> {
-    pub fn put<S: Sink>(value: &T, sink: &mut S, max: usize) -> Result<(), PakError> {
-        let writer = sink.stream()?;
-        writer.mark_secret();
+    pub fn put<S: Sink>(value: &T, sink: &mut S) -> Result<(), PakError> {
+        sink.sized(|writer| {
+            writer.mark_secret();
 
-        let start = writer.bytes.len();
-        writer.length(0);
-        let outer = mem::replace(&mut writer.secret, true);
-        let result = value.put_open(writer);
-        writer.secret = outer;
-        if let Err(error) = result {
-            return Err(redacted(error));
-        }
+            let start = writer.bytes.len();
+            let outer = mem::replace(&mut writer.secret, true);
+            let result = value.put_open(writer);
+            writer.secret = outer;
+            if let Err(error) = result {
+                return Err(redacted(error));
+            }
 
-        let end = writer.bytes.len();
-        let len = end - start - 1;
-        allowed(len, max, "bytes")?;
-
-        let width = length_of(len as u64);
-        if width > 1 {
-            writer.bytes.resize(end + width - 1, 0);
-            writer.bytes.copy_within(start + 1..end, start + width);
-        }
-
-        let mut remaining = len;
-        for byte in &mut writer.bytes[start..start + width] {
-            *byte = remaining as u8 | if remaining >= 128 { 128 } else { 0 };
-            remaining >>= 7;
-        }
-        if let Some(places) = &mut writer.bytes.places {
-            places.ranges.push(start + width..start + width + len);
-            places.known += 1;
-        }
-        Ok(())
+            let end = writer.bytes.len();
+            if let Some(places) = &mut writer.bytes.places {
+                places.ranges.push(start..end);
+                places.known += 1;
+            }
+            Ok(())
+        })
     }
 }
 impl<T: Pak> Secret<T> {
-    /// For a type that's a secret itself.
+    // Derived secrets can implement `wipe` without `Zeroize`.
     pub fn get<'a, S: Source<'a>>(source: &mut S) -> Result<T, Failed> {
         Self::open(
             source,
-            usize::MAX,
             |reader| T::get_open(reader),
             |value| value.wipe(true),
         )
@@ -58,21 +43,12 @@ impl<T: Pak> Secret<T> {
 
     fn open<'a, S: Source<'a>>(
         source: &mut S,
-        max: usize,
         get: fn(&mut Reader<'_>) -> Result<T, Failed>,
         wipe: fn(&mut T),
     ) -> Result<T, Failed> {
-        let reader = source.stream()?;
-        let budget = reader.budget;
-        let len = budget.check(reader.length())?;
-        if budget.watched.get() {
-            let start = reader.rest.as_ptr() as usize;
-            budget.saw_secret(start..start + len.min(reader.rest.len()));
-        }
-
-        budget.check(budget.within(len, max, "bytes"))?;
-        let bytes = budget.check(reader.take(len))?;
-        let mut inner = reader.inside(bytes, reader.depth);
+        let mut inner = source.sized()?;
+        let budget = inner.budget;
+        budget.record_secret(inner.rest);
         inner.secret = true;
 
         let mut value = match get(&mut inner) {
@@ -88,24 +64,26 @@ impl<T: Pak> Secret<T> {
     }
 }
 impl<T: Pak + Wipe> Secret<T> {
-    /// The same when we know what it's made of.
-    pub fn get_pieces<'a, P: Piece<Value = T>, S: Source<'a>>(
-        source: &mut S,
-        max: usize,
-    ) -> Result<T, Failed> {
-        let get = |reader: &mut Reader<'_>| P::get(reader, usize::MAX);
-        Self::open(source, max, get, |value| P::zero(value, true))
+    pub fn get_pieces<'a, P: Piece<Value = T>, S: Source<'a>>(source: &mut S) -> Result<T, Failed> {
+        Self::open(source, P::get, |value| P::zero(value, true))
     }
 
-    pub fn get_max<'a, S: Source<'a>>(source: &mut S, max: usize) -> Result<T, Failed> {
-        Self::open(source, max, T::get_secret, |value| {
+    pub fn get_wiped<'a, S: Source<'a>>(source: &mut S) -> Result<T, Failed> {
+        Self::open(source, T::get_secret, |value| {
             value.zero();
             value.wipe(true);
         })
     }
 }
 
-// Reports end up in logs, and an error from in here can have the secret in its text.
+#[cold]
+pub fn redact<T: Encode>(error: PakError) -> PakError {
+    match has_secret::<T>() {
+        true => redacted(error),
+        false => error,
+    }
+}
+
 #[cold]
 fn redacted(mut error: PakError) -> PakError {
     if let Some(mut report) = error.0.report.take() {
@@ -114,13 +92,24 @@ fn redacted(mut error: PakError) -> PakError {
 
     match &mut error.0.reason {
         PakReason::Invalid { got, .. } => *got = None,
-        reason @ PakReason::Refused { .. } => {
-            *reason = PakReason::Invalid {
-                msg: "a type in the secret said no, its error isn't shown",
-                got: None,
+        PakReason::NotSaved { start } => start.zeroize(),
+        reason @ PakReason::ValueRefused { .. } => {
+            *reason = PakReason::ValueRefused {
+                error: "there's a secret in it, so what your code said about it isn't shown".into(),
             };
         }
         PakReason::MaxLen { .. }
+        | PakReason::TypeChanged { .. }
+        | PakReason::UnsaidSecret { .. }
+        | PakReason::Broken
+        | PakReason::Empty
+        | PakReason::CutOff { .. }
+        | PakReason::OtherType { .. }
+        | PakReason::NoFile { .. }
+        | PakReason::File { .. }
+        | PakReason::NotFlushed { .. }
+        | PakReason::OldCache { .. }
+        | PakReason::OtherFormat { .. }
         | PakReason::TooDeep { .. }
         | PakReason::TooMuchMemory { .. }
         | PakReason::Allocation { .. }
@@ -131,11 +120,15 @@ fn redacted(mut error: PakError) -> PakError {
 }
 
 impl<T: Encode> Encode for Secret<T> {
+    type Bytes = PakSecretBytes;
+
+    const SHOWS: bool = false;
     const INLINE: usize = T::INLINE;
     const STACK: usize = T::STACK;
     const HANDWRITTEN: bool = false;
     const BORROWS: bool = T::BORROWS;
     const ALIGN: usize = T::ALIGN;
+    const MOST: Most = T::MOST.secret(T::SECRET);
 
     fn wipe(&mut self, _secret: bool) {
         (self.zeroize)(&mut self.value);
@@ -148,7 +141,7 @@ impl<T: Encode> Encode for Secret<T> {
 
     #[inline]
     fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
-        Self::put(&self.value, sink, usize::MAX)
+        Self::put(&self.value, sink)
     }
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
@@ -163,7 +156,7 @@ impl<T: Pak + Wipe> Pak for Secret<T> {
     #[inline]
     fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
         Ok(Self {
-            value: Self::get_max(source, usize::MAX)?,
+            value: Self::get_wiped(source)?,
             zeroize: T::zero,
         })
     }
@@ -171,4 +164,76 @@ impl<T: Pak + Wipe> Pak for Secret<T> {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         Pak::get_from(reader).map_err(|failed| reader.why(failed))
     }
+}
+
+/// Encodes `Zeroizing<T>` like a `T` marked with `#[pak(secret)]`.
+impl<T: Encode + Zeroize> Encode for Zeroizing<T> {
+    type Bytes = PakSecretBytes;
+
+    const INLINE: usize = T::INLINE;
+    const STACK: usize = T::STACK;
+    const MAX_BYTES: usize = match T::SECRET {
+        true => T::MAX_BYTES,
+        false => Most::number(T::MAX_BYTES).secret(false).bytes,
+    };
+    const MAX_ITEMS: usize = T::MAX_ITEMS;
+    const MOST: Most = T::MOST.secret(T::SECRET);
+    const HANDWRITTEN: bool = false;
+    const SECRET: bool = true;
+    const BORROWS: bool = T::BORROWS;
+    const ALIGN: usize = T::ALIGN;
+    const WAS: &'static [(usize, usize, &'static str)] = T::WAS;
+
+    fn wipe(&mut self, _secret: bool) {
+        (**self).zeroize();
+        (**self).wipe(true);
+    }
+
+    fn wire_shape(shape: &mut impl Shape) {
+        shape.secret::<Self>();
+    }
+
+    fn open_shape(shape: &mut impl Shape) {
+        T::open_shape(shape);
+    }
+
+    #[inline]
+    fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
+        Secret::<T>::put(self, sink)
+    }
+
+    #[inline]
+    fn put_open<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
+        T::put_open(self, sink)
+    }
+
+    fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
+        Encode::put_in(self, writer)
+    }
+}
+impl<T: Pak + Zeroize> Pak for Zeroizing<T> {
+    fn parts(parts: &mut impl Parts) {
+        T::parts(parts);
+    }
+
+    #[inline]
+    fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
+        Secret::<T>::get_wiped(source).map(Self::new)
+    }
+
+    #[inline]
+    fn get_open<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
+        T::get_open(source).map(Self::new)
+    }
+
+    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
+        Pak::get_from(reader).map_err(|failed| reader.why(failed))
+    }
+}
+impl<T: Zeroize> Sealed for Zeroizing<T> {}
+impl<T: MaxLen + Zeroize> MaxLen for Zeroizing<T> {
+    const HELD: Held = Held {
+        secrets: T::HELD.secrets + !T::SECRET as usize,
+        ..T::HELD
+    };
 }

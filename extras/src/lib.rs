@@ -17,19 +17,19 @@ pub fn measure<T, E>(
         }
     }
 
-    let mut samples = vec![Vec::with_capacity(ROUNDS); cases.len()];
+    let mut samples = vec![[0.0; ROUNDS]; cases.len()];
 
     for round in 0..ROUNDS {
         for offset in 0..cases.len() {
             let i = (round + offset) % cases.len();
             let elapsed = run(&cases[i], calls[i])?;
-            samples[i].push(elapsed.as_nanos() as f64 / f64::from(calls[i]));
+            samples[i][round] = elapsed.as_nanos() as f64 / f64::from(calls[i]);
         }
     }
 
     Ok(samples
-        .into_iter()
-        .map(|mut times| {
+        .iter_mut()
+        .map(|times| {
             times.sort_by(f64::total_cmp);
             times[ROUNDS / 2]
         })

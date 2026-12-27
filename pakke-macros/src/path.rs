@@ -1,11 +1,25 @@
 use proc_macro_crate::{Error, FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
+use std::{env, sync::LazyLock};
 use syn::{Ident, Path};
+
+static DIRECT: LazyLock<bool> = LazyLock::new(|| {
+    env::args_os().any(|arg| {
+        arg.as_encoded_bytes().starts_with(b"pakke=")
+            && std::path::Path::new(&arg)
+                .file_name()
+                .is_some_and(|file| file.as_encoded_bytes().starts_with(b"libpakke-"))
+    })
+});
 
 pub fn pakke(overridden: Option<Path>) -> syn::Result<TokenStream> {
     if let Some(path) = overridden {
         return Ok(quote!(#path));
+    }
+
+    if *DIRECT {
+        return Ok(quote!(::pakke));
     }
 
     let manifest = match crate_name("pakke") {
@@ -15,7 +29,6 @@ pub fn pakke(overridden: Option<Path>) -> syn::Result<TokenStream> {
         Err(error) => return Err(syn::Error::new(Span::call_site(), error)),
     };
 
-    // aktor reexports us, so an app with just aktor can derive too.
     match crate_name("aktor") {
         Ok(FoundCrate::Itself) => Ok(quote!(::aktor::pakke)),
         Ok(FoundCrate::Name(name)) => {

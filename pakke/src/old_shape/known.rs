@@ -1,53 +1,47 @@
-//! Somebody reads a thousand rows with `decode_from`, or a handwritten type calls it for each of its values. It's
-//! the same shape every time and comparing it takes ten times longer than reading a small row.
+use super::SharedMigration;
+use alloc::{collections::VecDeque, vec::Vec};
+use core::{any::TypeId, cell::RefCell};
 
-use super::{OldShape, SharedWay};
-use crate::Pak;
-use alloc::{collections::VecDeque, string::String};
-use core::{any::TypeId, cell::RefCell, marker::PhantomData};
+const MAX_ENTRIES: usize = 4;
 
-const MOST: usize = 4;
-
-/// These stay as long as the thread does.
-const LONGEST: usize = 64 << 10;
+const MAX_SHAPE_BYTES: usize = 64 << 10;
 
 struct Known {
     ty: TypeId,
-    shape: String,
-    way: Option<SharedWay>,
+    packed: Vec<u8>,
+    migration: Option<SharedMigration>,
 }
 
 std::thread_local! {
     static KNOWN: RefCell<VecDeque<Known>> = const { RefCell::new(VecDeque::new()) };
 }
 
-pub fn get<T: Pak + 'static>(shape: &str) -> Option<OldShape<T>> {
-    let find = |known: &RefCell<VecDeque<Known>>| {
-        let known = known.borrow();
-        let mut known = known.iter();
-        let found = known.find(|known| known.ty == TypeId::of::<T>() && known.shape == shape)?;
-        Some(OldShape {
-            way: found.way.clone(),
-            ty: PhantomData,
+pub fn get(ty: TypeId, packed: &[u8]) -> Option<Option<SharedMigration>> {
+    // `with` can panic during thread teardown.
+    KNOWN
+        .try_with(|known| {
+            known
+                .borrow()
+                .iter()
+                .find(|entry| entry.ty == ty && entry.packed == packed)
+                .map(|entry| entry.migration.clone())
         })
-    };
-    // A thread that's ending doesn't have these anymore.
-    KNOWN.try_with(find).ok()?
+        .ok()?
 }
 
-pub fn keep<T: Pak + 'static>(shape: &str, old: &OldShape<T>) {
-    if shape.len() > LONGEST {
+pub fn keep(ty: TypeId, packed: &[u8], expanded: usize, migration: &Option<SharedMigration>) {
+    if packed.len().max(expanded) > MAX_SHAPE_BYTES {
         return;
     }
 
     let new = Known {
-        ty: TypeId::of::<T>(),
-        shape: shape.into(),
-        way: old.way.clone(),
+        ty,
+        packed: packed.into(),
+        migration: migration.clone(),
     };
     let _ = KNOWN.try_with(|known| {
         let mut known = known.borrow_mut();
-        known.truncate(MOST - 1);
+        known.truncate(MAX_ENTRIES - 1);
         known.push_front(new);
     });
 }

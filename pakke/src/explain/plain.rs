@@ -12,7 +12,7 @@ impl Trace<'_> {
         self.value(root)?;
 
         self.expect("end of message");
-        if self.refusal.is_some() {
+        if self.decode_error.is_some() {
             self.reader.end()?;
         }
         let count = self.reader.rest.len();
@@ -37,9 +37,9 @@ impl Trace<'_> {
                 self.line(format_args!("{} (handwritten)", ty.name))
             }
             Form::Secret => {
-                let mut again = self.reader.inside(self.reader.rest, 0);
+                let mut preview = self.reader.inside(self.reader.rest, 0);
                 self.read(ty)?;
-                self.line(format_args!("secret ({})", size(again.length()?)))
+                self.line(format_args!("secret ({})", size(preview.length()?)))
             }
             Form::Leaf => self.leaf(ty),
             Form::Struct => {
@@ -68,7 +68,6 @@ impl Trace<'_> {
         }
     }
 
-    /// Reads the real thing, so whatever's wrong with it comes out the way it does in decode.
     fn read(&mut self, ty: &Schema) -> Result<(), PakError> {
         let Some(read) = ty.read else {
             return self.skip(ty);
@@ -82,25 +81,16 @@ impl Trace<'_> {
             Ok(()) => self.reader.position(),
             Err(_) => self.bytes.len(),
         };
-        self.hide_secrets(secrets, start..end);
+        self.hide_decoded_secrets(secrets, start..end);
         result
     }
 
-    /// The same for a value of our own that maybe nobody can read back.
     fn skip(&mut self, ty: &Schema) -> Result<(), PakError> {
-        let start = self.reader.position();
         match ty.form {
-            Form::Opaque => {
-                let Some((range, secrets)) = self.notes.take(start) else {
-                    return Err(PakError::invalid("nobody wrote down where this ends", None));
-                };
-                self.reader.take(range.len())?;
-                secrets.into_iter().for_each(|secret| self.hide(secret));
-            }
-            Form::Secret => {
+            Form::Opaque | Form::Secret => {
                 let bytes = self.reader.slice()?;
                 let end = self.reader.position();
-                self.hide(end - bytes.len()..end);
+                self.hide_encoded_secrets(end - bytes.len()..end);
             }
             _ if ty.text => {
                 self.reader.slice()?;
@@ -138,15 +128,14 @@ impl Trace<'_> {
             return self.variant(ty);
         }
 
-        let mut again = self.reader.inside(self.reader.rest, 0);
+        let mut preview = self.reader.inside(self.reader.rest, 0);
         self.read(ty)?;
         if ty.text {
-            let bytes = again.slice()?;
-            let text = show::text(str::from_utf8(bytes).map_err(PakError::from)?);
-            if bytes.len() > 64 {
+            let bytes = preview.slice()?;
+            let mut text = show::text(str::from_utf8(bytes).map_err(PakError::from)?);
+            if bytes.len() > show::TEXT_PREVIEW {
                 self.shortened = true;
-                let text = format!("{text} ({} bytes)", bytes.len());
-                return self.value_line(&ty.name, &text, true);
+                let _ = write!(text, " ({} bytes)", bytes.len());
             }
             return self.value_line(&ty.name, &text, true);
         }
@@ -154,13 +143,12 @@ impl Trace<'_> {
         if ty.numbers.is_empty() && ty.variants.is_empty() {
             return self.line(format_args!("{}", ty.name));
         }
-        let value = show::read(&ty.name, &mut again)?;
+        let value = show::read(&ty.name, &mut preview)?;
         self.value_line(&ty.name, &value, ty.is_long())
     }
 
     fn variant(&mut self, ty: &Schema) -> Result<(), Stop> {
         let tag = match ty.variants.len() {
-            // Nothing reads as one of these, let it say so itself.
             0 => return Ok(self.read(ty)?),
             1..=128 => usize::from(self.reader.byte()?),
             _ => self.reader.length()?,
@@ -183,7 +171,7 @@ impl Trace<'_> {
         self.covered(cover, |trace| trace.fields(&variant.fields))
     }
 
-    /// The tags in a value of our own are right.
+    // `explain` wrote the tag itself. Only `explain_bytes` needs to guard against a wrong tag.
     pub fn variant_cover(&mut self, ty: &Schema, tag: usize) -> Cover {
         match ty.read {
             Some(_) if cfg!(feature = "zeroize") => ty.cover(tag, &mut self.schemas),
@@ -200,7 +188,7 @@ impl Trace<'_> {
                 continue;
             }
 
-            if !self.hidden {
+            if !self.omitted {
                 let _ = write!(self.label, "{}: ", field.name);
             }
             self.inside(format_args!(".{}", field.name), |trace| trace.value(&ty))?;
@@ -210,12 +198,12 @@ impl Trace<'_> {
     }
 
     fn list(&mut self, ty: &Schema) -> Result<(), Stop> {
-        let (count, packed) = match self.reader.count(usize::MAX) {
+        let (count, packed) = match self.reader.count() {
             Ok(count) => count,
             Err(failed) => return Err(self.reader.why(failed).into()),
         };
-        if count > 1 {
-            self.refuse_random(ty);
+        if count > 1 && self.snapshot && ty.is_random() {
+            self.reject_random_order(ty);
         }
 
         let item = self.first(&ty.fields)?;
@@ -224,7 +212,7 @@ impl Trace<'_> {
             return self.value_line("count", "0", true);
         }
 
-        let (slot, levels) = self.item(ty);
+        let (slot, levels) = self.item_layout(ty);
         self.reader.budget.charge(slot.saturating_mul(count))?;
         let cover = self.list_cover();
         let inside = |trace: &mut Self| {
@@ -243,8 +231,7 @@ impl Trace<'_> {
         self.covered(cover, |trace| trace.deeper(levels, inside))
     }
 
-    /// What an item of a list takes, a bit less than that for a map.
-    pub fn item(&mut self, ty: &Schema) -> (usize, usize) {
+    pub fn item_layout(&mut self, ty: &Schema) -> (usize, usize) {
         let mut slot = 0usize;
         let mut levels = 0;
         for field in &ty.fields {
@@ -271,7 +258,7 @@ impl Trace<'_> {
         self.indent += 1;
         self.several(count, "rows", |trace, index| {
             for (name, item) in &fields {
-                if !trace.hidden {
+                if !trace.omitted {
                     let _ = write!(trace.label, "[{index}]{name}: ");
                 }
                 trace.inside(format_args!("[{index}]{name}"), |trace| trace.value(item))?;
@@ -282,7 +269,6 @@ impl Trace<'_> {
         Ok(())
     }
 
-    /// Bytes, bools and floats go after each other without anything in between.
     fn short(&mut self, item: &Schema, count: usize) -> Result<(), Stop> {
         let ty = item.name.as_str();
         let size = match ty {
@@ -320,11 +306,7 @@ impl Trace<'_> {
         self.value_line(&format!("[{ty}; {count}]"), &format!("[{values}]"), false)
     }
 
-    pub fn refuse_random(&self, ty: &Schema) {
-        if !self.snapshot || !ty.is_random() {
-            return;
-        }
-
+    pub fn reject_random_order(&self, ty: &Schema) -> ! {
         let name = match trimmed(&self.path) {
             "" => "the message",
             name => name,

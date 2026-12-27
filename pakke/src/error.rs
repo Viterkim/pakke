@@ -9,25 +9,33 @@ use er::*;
 
 const TOO_LONG: &str = "a list or text in here is too long for a table";
 
-/// Why encoding or decoding failed. [`encode`](crate::encode()) and [`decode`](crate::decode()) give you a printed report next to it.
-///
-/// ```rust,ignore
-/// match pakke::decode::<Vec<Player>>(&bytes) {
-///     Ok(players) => players,
-///     Err((err, report)) => match err.reason {
-///         PakReason::MaxLen { max, .. } => return too_long(max),
-///         _ => return hang_up(report),
-///     },
-/// }
-/// ```
+/// [`encode`](crate::encode()) and [`decode`](crate::decode()) return `(PakError, String)` on failure. Match on
+/// `error.reason` and print the report to see the field and the line in your code.
 pub struct PakError(pub Box<PakFailure>);
 impl PakError {
-    /// Takes anything you can turn into a `Box<dyn Error>`, like a message or your own error.
+    /// Reject a value with your own error or a message like `PakError::new("over 100%")`.
     ///
-    /// An `(error, report)` pair goes through `?` or `.into()`, so the report ends up in the one from [`encode`](crate::encode()) or [`decode`](crate::decode()).
+    /// For an `(error, report)` pair use `?` or `.into()`, that keeps the report.
     #[cold]
     pub fn new(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self::refused(error.into(), None)
+    }
+
+    #[cold]
+    pub(super) fn type_changed(reason: String) -> Self {
+        PakReason::TypeChanged {
+            error: reason.into(),
+        }
+        .into()
+    }
+
+    pub(super) fn is_rejection(&self) -> bool {
+        matches!(
+            self.reason,
+            PakReason::TypeChanged { .. }
+                | PakReason::ValueRefused { .. }
+                | PakReason::MaxLen { .. }
+        )
     }
 
     #[cold]
@@ -36,7 +44,7 @@ impl PakError {
             Ok(error) => *error,
             Err(error) => match error.downcast::<PakReason>() {
                 Ok(reason) => (*reason).into(),
-                Err(error) => PakReason::Refused { error }.into(),
+                Err(error) => PakReason::ValueRefused { error }.into(),
             },
         };
 
@@ -70,7 +78,7 @@ impl PakError {
         Self::invalid("unknown variant", Some(tag as u64)).in_field(type_name::<T>(), "tag")
     }
 
-    /// The message goes again without tables when one of its rows has something this long in it.
+    // `encode_limited` retries without tables on this error.
     #[cold]
     pub(super) fn too_long() -> Self {
         Self::invalid(TOO_LONG, None)
@@ -83,7 +91,6 @@ impl PakError {
     #[cold]
     #[track_caller]
     pub(super) fn reported(mut self, operation: &'static str, ty: &'static str) -> (Self, String) {
-        // Their report starts with their error, with the reason next to it you'd read it twice.
         let cause = match self.0.report.take() {
             Some(Report(report)) => report,
             None => self.0.reason.er_report(),
@@ -121,7 +128,6 @@ impl Debug for PakError {
 }
 impl Error for PakError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        // Their error is the first line of the report, and what was under it is only in there.
         match &self.report {
             Some(report) => Some(report),
             None => self.reason.source(),
@@ -160,24 +166,31 @@ impl From<PakReason> for PakError {
         Self(Box::new(PakFailure {
             reason,
             path: Vec::new(),
+            prefix: None,
             report: None,
         }))
     }
 }
 
-/// What's in a [`PakError`], you can read these straight off it.
+/// Access these fields directly on [`PakError`], like `error.reason`.
 pub struct PakFailure {
     pub reason: PakReason,
-    /// The fields on the way to the one that failed, starting at the message.
+    /// From the outermost field to the one that failed.
     pub path: Vec<PakField>,
+    pub(super) prefix: Option<String>,
     pub(super) report: Option<Report>,
 }
 impl PakFailure {
     /// The path as text, like `Room.players.name`.
     pub fn field(&self) -> Option<String> {
-        let first = self.path.first()?;
-        let ty = first.ty.split('<').next().unwrap_or(first.ty);
-        let mut text = String::from(ty.rsplit(':').next().unwrap_or(ty));
+        let mut text = match &self.prefix {
+            Some(prefix) => prefix.clone(),
+            None => {
+                let first = self.path.first()?;
+                let ty = first.ty.split('<').next().unwrap_or(first.ty);
+                String::from(ty.rsplit(':').next().unwrap_or(ty))
+            }
+        };
 
         for field in &self.path {
             text.push('.');
@@ -187,7 +200,6 @@ impl PakFailure {
     }
 }
 
-/// What somebody's error looked like before it got in here.
 pub struct Report(pub String);
 impl Display for Report {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
@@ -208,32 +220,91 @@ pub struct PakField {
     pub name: &'static str,
 }
 
-/// What you can do something about, all the ways bytes can be garbage are one [`Invalid`](Self::Invalid).
 #[derive(Er)]
 #[er(no_new)]
 pub enum PakReason {
-    /// Longer than the `max_len` on the field, or than the `ArrayVec` or `ArrayString` holds.
+    /// Over `max_len`, `max_items` or the capacity of an `ArrayVec` or `ArrayString`.
+    /// `max_len` counts bytes for text and whole messages, items for lists.
     MaxLen {
         count: usize,
         max: usize,
         unit: &'static str,
     },
-    /// Nested deeper than pakke goes.
-    TooDeep { max: usize },
-    /// Needs more memory than a message this size may use.
-    TooMuchMemory { max: usize },
-    /// Within the limits, but the allocator said no.
+    /// Large types can count for several levels.
+    TooDeep {
+        max: usize,
+    },
+    /// The [decode budget](crate::decode()) depends on the message size.
+    TooMuchMemory {
+        max: usize,
+    },
+    /// Allocation failed within the memory budget.
     Allocation {
         count: usize,
         #[er(source)]
         error: alloc::collections::TryReserveError,
     },
-    /// The bytes stop before the value does. A garbage length looks the same, so it doesn't mean the rest is still coming.
+    /// Ran out of bytes, possibly because of a bogus length.
     Truncated,
-    /// These bytes aren't this type, so they're garbage or from another version of it.
-    Invalid { msg: &'static str, got: Option<u64> },
-    /// A type said no to the value, like a `FromStr`, a `TryFrom` or a handwritten `Pak`. Or the value is from an older version and too much changed for [`decode_from`](crate::decode_from()).
-    Refused {
+    /// Check that the sender and receiver agree on the type.
+    Invalid {
+        msg: &'static str,
+        got: Option<u64>,
+    },
+    /// Your `impl Encode` needs `type Bytes = PakSecretBytes`, even if you only measured the secret with
+    /// `encoded_len`.
+    UnsaidSecret {
+        msg: &'static str,
+    },
+    NoFile {
+        path: String,
+    },
+    File {
+        path: String,
+        msg: &'static str,
+        #[er(source)]
+        error: Box<dyn Error + Send + Sync>,
+    },
+    /// The new file is in place but flushing the directory failed. After a power cut you could have the old file
+    /// again, or no file on the first save.
+    NotFlushed {
+        path: String,
+        #[er(source)]
+        error: Box<dyn Error + Send + Sync>,
+    },
+    Empty,
+    /// Missing the [`save`](crate::save()) header. `start` has up to 8 bytes as characters, or an empty string if
+    /// your type contains a secret.
+    NotSaved {
+        start: String,
+    },
+    /// Incomplete file. `all` is the expected size in bytes, or `None` if even the length is incomplete.
+    CutOff {
+        bytes: usize,
+        all: Option<usize>,
+    },
+    /// Invalid length, bad checksum or extra bytes after the file.
+    Broken,
+    /// After a rename put `#[pak(was = "OldName")]` on the type. When both types have the same name,
+    /// the error lists a few fields like `Save { name, volume }`. Check for renames missing a `was`.
+    OtherType {
+        saved: String,
+        wanted: String,
+    },
+    /// The type changed since [`save_cache`](crate::save_cache()) wrote the file. Rebuild the cache.
+    OldCache {
+        wanted: String,
+    },
+    OtherFormat {
+        format: usize,
+    },
+    /// Your type can't read this version of the file. See `error` for the field.
+    TypeChanged {
+        #[er(source)]
+        error: Box<dyn Error + Send + Sync>,
+    },
+    /// A `check`, `TryFrom`, `FromStr` or your own [`Pak`](trait@crate::Pak) impl rejected the value.
+    ValueRefused {
         #[er(source)]
         error: Box<dyn Error + Send + Sync>,
     },

@@ -1,23 +1,28 @@
-use super::{
-    Encode, explain,
-    old_shape::{outlook, shape::is_same},
-    shape,
-};
+use super::{Encode, explain, old_shape::compare_file, shape};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write,
     fs::{self, File},
     io::{ErrorKind, Write as _},
     path::Path,
 };
 
-/// Fails when [`shape`](crate::shape()) of `T` doesn't match `file` anymore. The first run writes the file and fails.
+/// Fails when your [`shape`](crate::shape()) changes. A tuple like `(ToServer, ToClient)` checks both.
+///
+/// The first run writes the file and fails. Commit it with your types. For types you can decode,
+/// the diff shows what [`load`](crate::load()) can still read. Delete the file and rerun to accept a change.
 #[track_caller]
 pub fn assert_shape<T: Encode>(file: impl AsRef<Path>) {
-    assert_file(file.as_ref(), &shape::<T>(), Snapshot::Shape(outlook::<T>));
+    assert_file(
+        file.as_ref(),
+        &shape::<T>(),
+        Snapshot::Shape(compare_file::<T>),
+    );
 }
 
-/// Fails when [`explain`](crate::explain()) of `value` doesn't match `file` anymore. The first run writes the file and fails.
+/// Like [`assert_shape`] for the bytes of one example message.
+///
+/// Panics on a `HashMap` or `HashSet` with more than one entry because the order can change between runs.
 #[track_caller]
 pub fn assert_bytes<T: Encode>(file: impl AsRef<Path>, value: &T) {
     let current = match explain::render(value, true) {
@@ -28,7 +33,6 @@ pub fn assert_bytes<T: Encode>(file: impl AsRef<Path>, value: &T) {
 }
 
 enum Snapshot {
-    /// Says what `decode_from` does with bytes from the saved one.
     Shape(fn(&str) -> String),
     Bytes,
 }
@@ -67,27 +71,38 @@ fn mismatch(file: &Path, saved: &str, current: &str, kind: Snapshot) -> String {
     let new: Vec<_> = current.lines().collect();
 
     let mut common = common_lines(&old, &new);
+    let unchanged = |line: &str| common.iter().any(|&(index, _)| old[index] == line);
+    let moved: HashSet<_> = match kind {
+        Snapshot::Shape(_) => old
+            .iter()
+            .copied()
+            .filter(|line| new.contains(line) && !unchanged(line))
+            .collect(),
+        Snapshot::Bytes => HashSet::new(),
+    };
     common.push((old.len(), new.len()));
 
     let (mut i, mut j) = (0, 0);
     for (a, b) in common {
         for line in &old[i..a] {
-            let _ = writeln!(report, "- {line}");
+            if !moved.contains(line) {
+                let _ = writeln!(report, "- {line}");
+            }
         }
         for line in &new[j..b] {
-            let _ = writeln!(report, "+ {line}");
+            let _ = match moved.contains(line) {
+                true => writeln!(report, "~ {line} moved"),
+                false => writeln!(report, "+ {line}"),
+            };
         }
 
         i = a + 1;
         j = b + 1;
     }
 
-    if let Snapshot::Shape(outlook) = kind {
-        report.push_str(&outlook(saved));
-        report.push_str(match is_same(saved, current) {
-            true => "Only the path of a handwritten type changed, so the bytes are the same. A program that compares `shape()` when it connects says no to an old one now. ",
-            false => "Check that old programs can still read these. ",
-        });
+    if let Snapshot::Shape(compare) = kind {
+        report.push_str(&compare(saved));
+        report.push_str("Check that old programs can still read these. ");
     }
     let _ = write!(
         report,
@@ -150,16 +165,11 @@ fn changed_field() {
     let old = "ToServer::Move\nToServer::Move.speed: u16\nToServer::Stop";
     let new = old.replace("u16", "u32");
 
-    assert_eq!(
-        mismatch(
-            Path::new("messages.txt"),
-            old,
-            &new,
-            Snapshot::Shape(|_| String::new())
-        ),
-        "messages.txt doesn't match your types anymore\n\
-         - ToServer::Move.speed: u16\n\
-         + ToServer::Move.speed: u32\n\
-         Check that old programs can still read these. If you meant it, delete messages.txt and run the test again."
+    let report = mismatch(
+        Path::new("messages.txt"),
+        old,
+        &new,
+        Snapshot::Shape(|_| String::new()),
     );
+    assert!(report.contains("- ToServer::Move.speed: u16\n+ ToServer::Move.speed: u32\n"));
 }

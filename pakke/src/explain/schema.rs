@@ -16,18 +16,17 @@ use std::{
 
 pub type Schemas = HashMap<fn() -> Schema, Rc<Schema>>;
 
-type Read = fn(&mut Reader<'_>) -> Result<(), PakError>;
+pub type Read = fn(&mut Reader<'_>) -> Result<(), PakError>;
 
-/// What stays hidden when the bytes in front of us could be the ones of a secret.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cover {
     Nothing,
-    /// Text, lists and what somebody wrote by hand. A few small numbers can't show much of a key.
+    // Hide text, lists and handwritten types.
     Long,
     All,
 }
 
-/// This many bytes in numbers are a key too, however small each of them is.
+// 16 bytes of numbers could be a whole key.
 pub const LONG: usize = 16;
 
 pub struct Field {
@@ -44,7 +43,6 @@ impl Field {
 }
 
 pub struct Variant {
-    /// `Command::Move`, or only `Some` for an Option.
     pub label: String,
     pub fields: Vec<Field>,
 }
@@ -76,17 +74,13 @@ pub struct Schema {
     pub slots: Slots,
     pub byte: bool,
     pub flat: bool,
-    /// The memory one of them takes in a list.
+    pub is_alias: bool,
     pub slot: usize,
     pub levels: usize,
-    /// The columns it has when it's made of numbers.
     pub numbers: Vec<Kind>,
     pub text: bool,
-    /// `None` when all we know is how to send it.
     pub read: Option<Read>,
-    /// The types of its fields, the shape only has them as something to send.
     parts: IntoIter<fn() -> Schema>,
-    /// What each variant has to hide, see [`Schema::cover`].
     covers: OnceCell<Vec<Cover>>,
 }
 impl Schema {
@@ -109,6 +103,7 @@ impl Schema {
             slots: T::SLOTS,
             byte: T::BYTE,
             flat: T::FLAT,
+            is_alias: false,
             slot: slot::<T>(),
             levels: levels::<T>(),
             numbers: Vec::new(),
@@ -122,16 +117,15 @@ impl Schema {
         schema
     }
 
-    /// A handwritten type can have a secret in it, we only know once we've read it.
-    pub fn may_hide(&self, schemas: &mut Schemas) -> bool {
-        let is_one = |form| matches!(form, Form::Opaque | Form::Secret);
-        is_one(self.form) || finds(self.all_fields(), schemas, is_one)
+    // A handwritten impl can read a secret without declaring it.
+    pub fn may_have_secret(&self, schemas: &mut Schemas) -> bool {
+        let may_have_secret = |form| matches!(form, Form::Opaque | Form::Secret);
+        may_have_secret(self.form) || any_field(self.all_fields(), schemas, may_have_secret)
     }
 
-    /// If it says itself that there's a secret in it.
-    pub fn hides(&self, schemas: &mut Schemas) -> bool {
-        let is_one = |form| form == Form::Secret;
-        is_one(self.form) || finds(self.all_fields(), schemas, is_one)
+    pub fn has_secret(&self, schemas: &mut Schemas) -> bool {
+        self.form == Form::Secret
+            || any_field(self.all_fields(), schemas, |form| form == Form::Secret)
     }
 
     fn all_fields(&self) -> impl Iterator<Item = &Field> {
@@ -139,55 +133,55 @@ impl Schema {
         self.fields.iter().chain(variants)
     }
 
-    /// The tag of a message can be wrong or from another version, and then the secret of one variant gets read as
-    /// the name in another one.
     pub fn cover(&self, tag: usize, schemas: &mut Schemas) -> Cover {
         let covers = self.covers.get_or_init(|| {
-            let variants = self.variants.iter();
-            let is_one = |form| form == Form::Secret;
-            let hides = variants.map(|variant| finds(variant.fields.iter(), schemas, is_one));
-            let hides: Vec<_> = hides.collect();
-
-            let covers = self.variants.iter().enumerate().map(|(tag, variant)| {
-                let mut others = hides.iter().enumerate();
-                match others.any(|(other, &hides)| hides && other != tag) {
-                    false => Cover::Nothing,
-                    true if numbers(&mut variant.fields.iter(), schemas, 0) < LONG => Cover::Long,
-                    true => Cover::All,
+            let mut secret_count = 0usize;
+            let mut secret_tag = 0;
+            for (tag, variant) in self.variants.iter().enumerate() {
+                if any_field(variant.fields.iter(), schemas, |form| form == Form::Secret) {
+                    secret_count += 1;
+                    secret_tag = tag;
                 }
-            });
-            covers.collect()
+            }
+
+            self.variants
+                .iter()
+                .enumerate()
+                .map(|(tag, variant)| match secret_count {
+                    0 => Cover::Nothing,
+                    1 if tag == secret_tag => Cover::Nothing,
+                    _ if number_bytes(&mut variant.fields.iter(), schemas, 0) < LONG => Cover::Long,
+                    _ => Cover::All,
+                })
+                .collect()
         });
         covers.get(tag).copied().unwrap_or(Cover::All)
     }
 
-    /// If it's as long as a key on its own.
     pub fn is_long(&self) -> bool {
         let bytes = self.numbers.iter().map(|kind| usize::from(kind.bytes));
         self.text || !self.variants.is_empty() || bytes.sum::<usize>() >= LONG
     }
 
-    /// The order of these is different every time.
     pub fn is_random(&self) -> bool {
         matches!(self.form, Form::Set | Form::Map) && self.name.starts_with("Hash")
     }
 
-    /// Whether a list of these fits on one line.
     pub fn is_short(&self) -> bool {
         self.form == Form::Leaf
+            && !self.is_alias
             && matches!(self.name.as_str(), "u8" | "i8" | "bool" | "f32" | "f64")
     }
 }
 
-/// If one of these is somewhere in the types of those fields.
-fn finds<'f>(
+fn any_field<'f>(
     fields: impl Iterator<Item = &'f Field>,
     schemas: &mut Schemas,
-    is_one: impl Fn(Form) -> bool,
+    matches: impl Fn(Form) -> bool,
 ) -> bool {
     let mut seen = HashSet::new();
-    let mut left: Vec<_> = fields.map(|field| field.describe).collect();
-    while let Some(describe) = left.pop() {
+    let mut pending: Vec<_> = fields.map(|field| field.describe).collect();
+    while let Some(describe) = pending.pop() {
         if !seen.insert(describe) {
             continue;
         }
@@ -195,17 +189,19 @@ fn finds<'f>(
         let ty = schemas
             .entry(describe)
             .or_insert_with(|| Rc::new(describe()));
-        if is_one(ty.form) {
+        if matches(ty.form) {
             return true;
         }
-        left.extend(ty.all_fields().map(|field| field.describe));
+        pending.extend(ty.all_fields().map(|field| field.describe));
     }
     false
 }
 
-/// How many bytes the numbers in there have, without the ones in a list.
-fn numbers(fields: &mut dyn Iterator<Item = &Field>, schemas: &mut Schemas, depth: usize) -> usize {
-    // It holds itself, or it's so deep that nobody misses the numbers.
+fn number_bytes(
+    fields: &mut dyn Iterator<Item = &Field>,
+    schemas: &mut Schemas,
+    depth: usize,
+) -> usize {
     if depth > 8 {
         return LONG;
     }
@@ -213,7 +209,7 @@ fn numbers(fields: &mut dyn Iterator<Item = &Field>, schemas: &mut Schemas, dept
     let mut sum = 0usize;
     for field in fields {
         let ty = field.ty(schemas);
-        let inside = |schemas| numbers(&mut ty.all_fields(), schemas, depth + 1);
+        let inside = |schemas| number_bytes(&mut ty.all_fields(), schemas, depth + 1);
         let bytes = match ty.form {
             Form::Leaf => ty.numbers.iter().map(|kind| usize::from(kind.bytes)).sum(),
             Form::Array(count) => inside(schemas).saturating_mul(count),
@@ -281,6 +277,11 @@ impl Shape for Schema {
         }
     }
 
+    fn alias<T: Encode>(&mut self) {
+        self.is_alias = T::BULK;
+        T::wire_shape(self);
+    }
+
     fn secret<T: Encode>(&mut self) {
         self.form = Form::Secret;
         self.name = "secret".into();
@@ -305,7 +306,6 @@ impl Shape for Schema {
     fn end_variant(&mut self) {}
 
     fn item<T: Encode>(&mut self, name: &str) {
-        // The items of an Option or a Result are what's in their variants.
         if self.form == Form::Enum {
             self.variants.push(Variant {
                 label: name.into(),

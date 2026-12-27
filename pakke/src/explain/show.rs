@@ -6,14 +6,12 @@ use std::{
 };
 
 pub const PREVIEW: usize = 10;
+pub const TEXT_PREVIEW: usize = 64;
 
-/// What the numbers of a column stand for.
 #[derive(Clone, Copy)]
 pub enum Show<'a> {
     Number(&'a str),
-    /// How long a text or a list is.
     Length,
-    /// This many bytes of an array.
     Word(usize),
     Tag(&'a [Variant]),
 }
@@ -36,7 +34,6 @@ impl Show<'_> {
         }
     }
 
-    /// What gets added to all of them.
     pub fn base(self, bits: u64) -> String {
         match self {
             Self::Number("f32" | "f64") | Self::Word(_) => format!("{bits:#x}"),
@@ -46,7 +43,6 @@ impl Show<'_> {
     }
 }
 
-/// How you'd write a number in Rust, from the bits a column has for it.
 pub fn number(ty: &str, bits: u64) -> String {
     match plain_type(ty) {
         "i8" => (bits as i8).to_string(),
@@ -64,7 +60,6 @@ pub fn number(ty: &str, bits: u64) -> String {
     }
 }
 
-/// The same from a value that's not in a table.
 pub fn read(ty: &str, reader: &mut Reader<'_>) -> Result<String, PakError> {
     let ty = plain_type(ty);
     let bits = match ty {
@@ -104,10 +99,10 @@ pub fn size(bytes: usize) -> String {
 }
 
 pub fn text(text: &str) -> String {
-    if text.len() <= 64 {
+    if text.len() <= TEXT_PREVIEW {
         return format!("{text:?}");
     }
 
-    let start = &text[..text.floor_char_boundary(64)];
+    let start = &text[..text.floor_char_boundary(TEXT_PREVIEW)];
     format!("{start:?} …")
 }

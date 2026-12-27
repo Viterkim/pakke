@@ -1,15 +1,23 @@
 use crate::{
-    Encode, Failed, Guard, Pak, PakError, Parts, Shape, Sink, Slots, Source, TABLE_STACK, Walk,
-    aggregate_size, alignment, stack_size, table::write,
+    Encode, Failed, Guard, Held, MaxLen, Most, Pak, PakError, Parts, Shape, Sink, Slots, Source,
+    TABLE_STACK, Walk, aggregate_size, alignment, sealed::Sealed, stack_size, struct_size,
+    table::write, variant_stack,
 };
+use alloc::vec::Vec;
 use core::convert::Infallible;
 
 impl<T: Encode> Encode for Option<T> {
-    const INLINE: usize = aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[], &[T::INLINE]]);
-    const STACK: usize = stack_size(Self::INLINE.saturating_add(TABLE_STACK), &[&[T::STACK]]);
+    type Bytes = T::Bytes;
+
+    const SHOWS: bool = T::SHOWS;
+    const INLINE: usize = aggregate_size::<Self>(2, &[&[T::INLINE]]);
+    const STACK: usize = stack_size(Self::INLINE.saturating_add(TABLE_STACK), &[T::STACK]);
     const SLOTS: Slots = Slots::variants(2, 1);
+    const MAX_BYTES: usize = T::MAX_BYTES.saturating_add(1);
+    const MAX_ITEMS: usize = T::MAX_ITEMS;
+    const MOST: Most = T::MOST.optional();
     const BORROWS: bool = T::BORROWS;
-    const ALIGN: usize = alignment::<Self>(Self::BORROWS, &[T::ALIGN]);
+    const ALIGN: usize = alignment::<Self>(&[T::ALIGN]);
 
     #[cfg(feature = "zeroize")]
     fn wipe(&mut self, secret: bool) {
@@ -19,8 +27,7 @@ impl<T: Encode> Encode for Option<T> {
     }
 
     fn wire_shape(shape: &mut impl Shape) {
-        shape.container(format_args!("Option"));
-        shape.item::<T>("Some");
+        shape.option::<T>();
     }
 
     #[cfg(feature = "zeroize")]
@@ -47,7 +54,7 @@ impl<T: Encode> Encode for Option<T> {
         }
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl<T: Pak> Pak for Option<T> {
     fn parts(parts: &mut impl Parts) {
@@ -59,26 +66,40 @@ impl<T: Pak> Pak for Option<T> {
         match source.tag::<2, 1>()? {
             0 => Ok(None),
             1 => source.variant(0).map(Some),
-            tag => Err(source.fail(PakError::invalid(
-                "an Option starts with 0 or 1",
-                Some(tag as u64),
-            ))),
+            tag => Err(source.fail(invalid_option_tag(tag))),
         }
     }
 
-    through!(decode);
+    decode_data!();
+}
+
+#[cold]
+fn invalid_option_tag(tag: usize) -> PakError {
+    PakError::invalid("an Option starts with 0 or 1", Some(tag as u64))
+}
+
+impl<T: Sealed> Sealed for Option<T> {}
+impl<T: MaxLen> MaxLen for Option<T> {
+    const HELD: Held = Held {
+        options: T::HELD.options + 1,
+        ..T::HELD
+    };
 }
 
 impl<T: Encode, E: Encode> Encode for Result<T, E> {
-    const INLINE: usize =
-        aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[T::INLINE], &[E::INLINE]]);
-    const STACK: usize = stack_size(
+    type Bytes = sent_bytes!(T::Bytes, E::Bytes);
+
+    const SHOWS: bool = T::SHOWS || E::SHOWS;
+    const INLINE: usize = aggregate_size::<Self>(2, &[&[T::INLINE], &[E::INLINE]]);
+    const STACK: usize = variant_stack(
         Self::INLINE.saturating_add(TABLE_STACK),
-        &[&[T::STACK], &[E::STACK]],
+        1,
+        &[T::STACK, E::STACK],
     );
     const SLOTS: Slots = Slots::variants(2, 2);
+    const MOST: Most = Most::variants([T::MOST, E::MOST]).inside();
     const BORROWS: bool = T::BORROWS || E::BORROWS;
-    const ALIGN: usize = alignment::<Self>(Self::BORROWS, &[T::ALIGN, E::ALIGN]);
+    const ALIGN: usize = alignment::<Self>(&[T::ALIGN, E::ALIGN]);
 
     #[cfg(feature = "zeroize")]
     fn wipe(&mut self, secret: bool) {
@@ -113,7 +134,7 @@ impl<T: Encode, E: Encode> Encode for Result<T, E> {
         }
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl<T: Pak, E: Pak> Pak for Result<T, E> {
     fn parts(parts: &mut impl Parts) {
@@ -133,11 +154,14 @@ impl<T: Pak, E: Pak> Pak for Result<T, E> {
         }
     }
 
-    through!(decode);
+    decode_data!();
 }
 
 impl Encode for Infallible {
+    type Bytes = Vec<u8>;
+
     const STACK: usize = 0;
+    const MOST: Most = Most::NOTHING;
     const SLOTS: Slots = Slots::NONE;
 
     fn wire_shape(shape: &mut impl Shape) {
@@ -151,7 +175,7 @@ impl Encode for Infallible {
         match *self {}
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl Pak for Infallible {
     #[cfg_attr(fast, inline(always))]
@@ -159,11 +183,14 @@ impl Pak for Infallible {
         Err(source.fail(PakError::empty_enum::<Self>()))
     }
 
-    through!(decode);
+    decode_data!();
 }
 
 impl Encode for () {
+    type Bytes = Vec<u8>;
+
     const INLINE: usize = 0;
+    const MOST: Most = Most::NOTHING;
     const STACK: usize = 0;
     const SLOTS: Slots = Slots::NONE;
 
@@ -178,7 +205,7 @@ impl Encode for () {
         Ok(())
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl Pak for () {
     #[cfg_attr(fast, inline(always))]
@@ -186,17 +213,21 @@ impl Pak for () {
         Ok(())
     }
 
-    through!(decode);
+    decode_data!();
 }
 
 macro_rules! tuple {
     ($(($($ty:ident:$index:tt),+)),* $(,)?) => { $(
         impl<$($ty: Encode),+> Encode for ($($ty,)+) {
-            const INLINE: usize = aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[$($ty::INLINE),+]]);
-            const STACK: usize = stack_size(Self::INLINE, &[&[$($ty::STACK),+]]);
+            type Bytes = sent_bytes!($($ty::Bytes),+);
+
+            const SHOWS: bool = $($ty::SHOWS)||+;
+            const INLINE: usize = struct_size::<Self>(&[$($ty::INLINE),+]);
+            const STACK: usize = stack_size(Self::INLINE, &[$($ty::STACK),+]);
             const SLOTS: Slots = Slots::sum(&[$($ty::SLOTS),+]);
+            const MOST: Most = Most::fields([$($ty::MOST),+]);
             const BORROWS: bool = $($ty::BORROWS)||+;
-            const ALIGN: usize = alignment::<Self>(Self::BORROWS, &[$($ty::ALIGN),+]);
+            const ALIGN: usize = alignment::<Self>(&[$($ty::ALIGN),+]);
 
             #[cfg(feature = "zeroize")]
             fn wipe(&mut self, secret: bool) {
@@ -248,7 +279,7 @@ macro_rules! tuple {
                 Ok(())
             }
 
-            through!(encode);
+            encode_data!();
         }
         impl<$($ty: Pak),+> Pak for ($($ty,)+) {
             fn parts(parts: &mut impl Parts) {
@@ -271,7 +302,7 @@ macro_rules! tuple {
                 Ok(($($ty,)+))
             }
 
-            through!(decode);
+            decode_data!();
         }
     )* };
 }

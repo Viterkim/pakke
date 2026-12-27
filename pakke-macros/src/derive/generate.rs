@@ -1,160 +1,109 @@
 use super::{
-    Member, Missing, Shape,
+    Body, GUARDS, Member, Missing, Shape,
     bounds::{
-        Borrows, Half, add_bounds, borrowed_from, check_endless, is_generic, readable, slice_item,
-        unseen,
+        Borrows, Direction, ReplaceLifetimes::Static, add_bounds, borrowed_from, is_generic,
+        readable, slice_item,
     },
-    convert,
-    parse::{check_was, is_packed, options, variant_options},
+    convert, layout,
+    parse::{check_fields, options},
+    remote,
+    sent::{bytes_of, sent_bytes},
+    whole,
 };
-use crate::{names, path};
-use proc_macro2::{Literal, Span, TokenStream};
+use crate::{
+    names::{self, Names},
+    path,
+};
+use proc_macro2::{Literal, TokenStream};
 use quote::{ToTokens, quote, quote_spanned};
-use std::{
-    collections::HashSet,
-    hash::{DefaultHasher, Hash, Hasher},
-};
+use std::collections::HashSet;
 use syn::{
-    Attribute, Data, DeriveInput, Expr, Fields, GenericParam, Lifetime, Meta, Type, TypeParam,
-    ext::IdentExt, parse_quote, spanned::Spanned, visit_mut::VisitMut,
+    Attribute, Data, DeriveInput, Expr, Fields, Meta, Type, ext::IdentExt, parse_quote,
+    spanned::Spanned, visit_mut::VisitMut,
 };
-
-// Without secrets there's nothing to wipe, and the guards double what the compiler gets to read.
-const GUARDS: bool = cfg!(feature = "zeroize");
-
-const UNUSED_DEFAULT: &str = "a secret can only be read when nothing in it changed, so pak(default) never gets used in there";
 
 pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
-    let options = options(&input.attrs)?;
-    let pakke = path::pakke(options.krate)?;
+    let mut options = options(&input.attrs)?;
+    let pakke = path::pakke(options.krate.take())?;
+    if let Some(wire) = options.send_as.take() {
+        return whole::expand(input, options, &wire, &pakke);
+    }
+
     let name = &input.ident;
     let mut encode_generics = input.generics.clone();
 
-    let mut reserved = HashSet::new();
-    let tokens = input.to_token_stream();
-    let macro_syntax = names::collect(tokens.clone(), &mut reserved);
-
-    // We can't see which names a macro will expand to, so we add a hash to avoid collisions.
-    let suffix = macro_syntax.then(|| {
-        let mut hash = DefaultHasher::new();
-        tokens.to_string().hash(&mut hash);
-        format!("_{:016x}", hash.finish())
-    });
-    let suffix = suffix.unwrap_or_default();
-    let mut binding = |base: &str| names::binding(&mut reserved, &format!("{base}{suffix}"));
-    let sink = binding("__pakke_sink");
-    let source = binding("__pakke_source");
-    let tag = binding("__pakke_tag");
-    let secret = binding("__pakke_secret");
-    let walk = binding("__pakke_walk");
-    let error = binding("__pakke_error");
-    let place = binding("__pakke_place");
-    let rows = binding("__pakke_rows");
-    let row = binding("__pakke_row");
-    let block = binding("__pakke_block");
-    let through = binding("__PakkeThrough");
-    let with = binding("__pakke_with");
-    let made = binding("__PakkeMade");
-    let bytes = binding("__pakke_bytes");
-    let bytes = Lifetime::new(&format!("'{bytes}"), Span::mixed_site());
-    let failed = binding("__pakke_failed");
-    let failed = Lifetime::new(&format!("'{failed}"), Span::mixed_site());
-    let stuck = binding("__pakke_stuck");
-    let stuck = Lifetime::new(&format!("'{stuck}"), Span::mixed_site());
+    let mut names = Names::of(&input);
+    let sink = names.binding("__pakke_sink");
+    let source = names.binding("__pakke_source");
+    let tag = names.binding("__pakke_tag");
+    let secret = names.binding("__pakke_secret");
+    let walk = names.binding("__pakke_walk");
+    let error = names.binding("__pakke_error");
+    let place = names.binding("__pakke_place");
+    let rows = names.binding("__pakke_rows");
+    let row = names.binding("__pakke_row");
+    let block = names.binding("__pakke_block");
+    let through = names.binding("__PakkeThrough");
+    let sent_param = names.binding("__PakkeBytes");
+    let with = names.binding("__pakke_with");
+    let output = names.binding("__PakkeMade");
+    let bytes = names.lifetime("__pakke_bytes");
+    let failed = names.lifetime("__pakke_failed");
+    let variant_failed = names.lifetime("__pakke_stuck");
 
     let deprecated = is_deprecated(&input).then(|| quote!(#[allow(deprecated)]));
     let bounded = options.bound.is_some();
 
-    if let Some(bound) = options.bound {
-        encode_generics.make_where_clause().predicates.extend(bound);
+    if let Some(bound) = &options.bound {
+        encode_generics
+            .make_where_clause()
+            .predicates
+            .extend(bound.iter().cloned());
     }
     let mut generics = encode_generics.clone();
 
-    let mut shapes = Vec::new();
-    let mut variants_were = Vec::new();
-    let variants = match input.data {
-        Data::Struct(structure) => {
-            shapes.push(Shape::parse(structure.fields)?);
-            None
-        }
-        Data::Enum(enumeration) => {
-            let variants = enumeration
-                .variants
-                .into_iter()
-                .map(|variant| {
-                    variants_were.push(variant_options(&variant)?);
-                    shapes.push(Shape::parse(variant.fields)?);
-                    Ok(variant.ident)
-                })
-                .collect::<syn::Result<Vec<_>>>()?;
-
-            Some(variants)
-        }
-        Data::Union(_) => {
-            return Err(syn::Error::new_spanned(
-                name,
-                "Pak supports structs and enums",
-            ));
-        }
+    let body = &Body::parse(input.data, name, options.default.is_some())?;
+    let shapes = body.shapes();
+    let conversions = if let Some(remote) = &options.remote {
+        let impls = remote::conversions(name, &input.generics, &input.attrs, remote, body, &pakke)?;
+        Some(quote!(#deprecated #impls))
+    } else {
+        None
     };
 
-    let names = variants.iter().flatten().zip(&variants_were);
-    let names: Vec<_> = names
-        .map(|(name, was)| (name.unraw().to_string(), &**was))
-        .collect();
-    check_was(&names)?;
-
+    check_fields(body, name, &options)?;
     let hidden = options.secret;
-    if hidden {
-        for field in shapes.iter().flat_map(|shape| &shape.members) {
-            if let Some(wire) = &field.send_as {
-                return Err(syn::Error::new_spanned(
-                    wire,
-                    "pak(secret) can't be combined with pak(as = Type)",
-                ));
-            }
-        }
-    }
-    if let Some(default) = &options.default {
-        if hidden {
-            return Err(syn::Error::new_spanned(default, UNUSED_DEFAULT));
-        }
+    if options.default.is_some() && !input.generics.params.is_empty() && !bounded {
         let (_, arguments, _) = input.generics.split_for_impl();
-        if !input.generics.params.is_empty() && !bounded {
-            let bound = parse_quote!(#name #arguments: ::core::default::Default);
-            generics.make_where_clause().predicates.push(bound);
-        }
-    }
-
-    for field in shapes.iter().flat_map(active) {
-        check_endless(field.wire(), name)?;
-        if hidden && field.missing.is_some() {
-            return Err(syn::Error::new_spanned(&field.ty, UNUSED_DEFAULT));
-        }
+        let bound = parse_quote!(#name #arguments: ::core::default::Default);
+        generics.make_where_clause().predicates.push(bound);
     }
 
     if !bounded {
         add_bounds(
             &mut encode_generics,
             name,
-            &shapes,
+            body,
             hidden,
-            Half::Encode,
+            Direction::Encode,
             &pakke,
         );
     }
-    // Somebody can write a `Pak` for a `&'static Thing` that looks it up, everything else that borrows can only be sent.
-    let sent_only = shapes.iter().flat_map(active).any(|field| {
+
+    // &'static Thing can have its own impl Pak.
+    let sent_only = body.active().any(|field| {
         let borrows = Borrows::of(field.wire());
-        let plain = !hidden && !field.secret && field.send_as.is_none();
-        borrows.any() && !plain || borrows.lifetime || Borrows::of(&field.ty).lifetime
+        let converted = field.send_as.is_some();
+        borrows.lifetime
+            || (hidden || field.marked || converted) && borrows.any()
+            || converted && Borrows::of(&field.ty).lifetime
     });
     if sent_only {
         generics = encode_generics.clone();
     } else if !bounded {
-        add_bounds(&mut generics, name, &shapes, hidden, Half::Decode, &pakke);
+        add_bounds(&mut generics, name, body, hidden, Direction::Decode, &pakke);
     }
-    readable(&mut generics, &shapes, &pakke);
+    readable(&mut generics, name, body, bounded, &pakke);
 
     let field_count = shapes
         .iter()
@@ -162,10 +111,10 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         .max()
         .unwrap_or(0);
     let bindings: Vec<_> = (1..=field_count)
-        .map(|index| binding(&format!("__pakke_field_{index}")))
+        .map(|index| names.binding(&format!("__pakke_field_{index}")))
         .collect();
-    let guards: Vec<_> = (1..=field_count)
-        .map(|index| binding(&format!("__pakke_guard_{index}")))
+    let guards: Vec<_> = (1..field_count)
+        .map(|index| names.binding(&format!("__pakke_guard_{index}")))
         .collect();
 
     let result = quote!(::core::result::Result);
@@ -177,19 +126,22 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     };
-    let blame = |field: &Member| {
-        let out = if variants.is_some() { &stuck } else { &failed };
-        let name = field.label();
-        quote!(break #out (#error, #name))
+    let error_label = if body.is_enum() {
+        &variant_failed
+    } else {
+        &failed
     };
-    // Every field breaks out to one place that says which one it was, that's a lot less code than doing it at each of them.
-    let blamed = |body: TokenStream| {
+    let field_error = |field: &Member| {
+        let name = field.label();
+        quote!(break #error_label (#error, #name))
+    };
+    let encode_fields = |body: TokenStream| {
         quote! {
             let (#error, #place) = #failed: { #body };
             #result::Err(#pakke::PakError::in_field(#error, ::core::any::type_name::<Self>(), #place))
         }
     };
-    let read_checked = |value: TokenStream, field: &Member| {
+    let read_or_fail = |value: TokenStream, field: &Member| {
         let name = field.label();
         quote! {
             match #value {
@@ -198,102 +150,74 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     };
-    let read_blamed = |body: TokenStream| {
+    let decode_fields = |body: TokenStream| {
         quote! {
             let #place = #failed: { #body };
             #result::Err(#pakke::Source::blame(#source, ::core::any::type_name::<Self>(), #place))
         }
     };
 
+    let check_field = |field: &Member, value: TokenStream| {
+        let checked = convert::check(field.check.as_ref()?, &field.ty, value, &row, &pakke);
+        let wire = field.wire();
+        let sent = match field.secret() {
+            true => parse_quote!(#pakke::Secret<#wire>),
+            false => wire.clone(),
+        };
+        Some(convert::hide(checked, &sent, &pakke))
+    };
     let send = |field: &Member, value: TokenStream, otherwise: TokenStream| {
         let ty = field.wire();
-        let mut arg = value;
-        let mut setup = TokenStream::new();
-
-        if let Some(wire) = &field.send_as {
-            let converted = convert::encode(&field.ty, wire, arg, &pakke, &tag, &sink);
-            let converted = ok_or(converted, otherwise);
-            let guard = GUARDS.then(|| {
-                quote! {
-                    #[allow(unused_imports)]
-                    use #pakke::Fallback as _;
-                    let #tag = #pakke::Guard::new(&mut #tag, #pakke::Encode::wipe, #pakke::Sink::is_secret(#sink)).protect();
+        let checked = check_field(field, value.clone()).map(|check| {
+            quote! {
+                if let #result::Err(#error) = #pakke::Sink::foreign(#sink, || #check) {
+                    #otherwise;
                 }
-            });
-            setup = quote! {
-                #[allow(unused_mut)]
-                let mut #tag: #wire = #converted;
-                #guard
-            };
-            arg = if GUARDS {
-                quote!(&*#tag)
-            } else {
-                quote!(&#tag)
-            };
-        }
-
-        let put = match &field.max_len {
-            _ if field.secret => {
-                let max = limit(field);
-                quote!(#pakke::Secret::<#ty>::put(#arg, #sink, #max))
             }
-            Some(max) => {
-                quote_spanned!(ty.span()=> #pakke::put_max::<#ty, _>(#arg, #sink, const { #max }))
-            }
-            None => quote!(<#ty as #pakke::Encode>::put_in(#arg, #sink)),
+        });
+        let (setup, arg) = if let Some(wire) = &field.send_as {
+            let converted = convert::encode(&field.ty, wire, value, &pakke, &tag, &sink);
+            let converted = convert::hide(converted, wire, &pakke);
+            let converted = ok_or(converted, otherwise);
+            convert::keep(wire, converted, &pakke, &tag, &sink)
+        } else {
+            (TokenStream::new(), value)
+        };
+        let setup = match checked {
+            Some(checked) => quote!(#checked #setup),
+            None => setup,
         };
 
-        (setup, put)
+        let plain = quote!(<#ty as #pakke::Encode>::put_in(#arg, #sink));
+        let put = match field.secret() {
+            true => quote! {
+                if const { #pakke::has_marks::<#ty>() } {
+                    #plain
+                } else {
+                    #pakke::Secret::<#ty>::put(#arg, #sink)
+                }
+            },
+            false => plain,
+        };
+
+        (
+            setup,
+            convert::put_with_max_len(ty, field.max_len.as_ref(), put, &pakke, &sink),
+        )
     };
     let write = |field: &Member, value: TokenStream| {
-        let (setup, put) = send(field, value, blame(field));
-        let put = ok_or(put, blame(field));
-        quote!({ #setup #put; })
-    };
-    let field_list = GUARDS.then(|| quote!(FieldList as _, FieldPieces as _,));
-    let read = |field: &Member| {
-        let ty = field.wire();
-        let pieces = GUARDS.then(|| convert::pieces(ty, &pakke)).flatten();
-        let made_of = pieces.as_ref().map(|pieces| quote!(, #pieces));
-        // One more to go through before the ones without pieces.
-        let more = pieces.is_some().then(|| quote!(&));
-        let get = match &field.max_len {
-            _ if field.secret => {
-                let max = limit(field);
-                match is_generic(ty, &input.generics) && pieces.is_none() {
-                    true => quote!(#pakke::Secret::<#ty>::get_max(#source, #max)),
-                    false => {
-                        quote!((#more &&#pakke::Field::<#ty #made_of>::NEW).pakke_read_secret(#source, #max))
-                    }
-                }
-            }
-            Some(max) => quote_spanned! {ty.span()=>
-                (#more &&#pakke::Field::<#ty #made_of>::NEW).pakke_read_max(#source, const { #max })
-            },
-            None if GUARDS => {
-                quote_spanned!(ty.span()=> (#more &&#pakke::Field::<#ty #made_of>::NEW).pakke_read(#source))
-            }
-            // Only `FieldList` needs the method, and rustc takes a lot longer to look one up. The `<` is there
-            // so the error for a reference starts at the field, without it that's the whole derive.
-            None => quote_spanned!(ty.span()=> <#pakke::Field<#ty>>::pakke_get(#source)),
-        };
-        let Some(wire) = &field.send_as else {
-            return read_checked(get, field);
-        };
-
-        let value = read_checked(get, field);
-        let converted = convert::decode(&field.ty, wire, quote!(#tag), &pakke, &tag, &source);
-        let checked = quote!(#pakke::Source::check(#source, #tag));
-        let checked = read_checked(checked, field);
+        let failed = field_error(field);
+        let (setup, put) = send(field, value, failed.clone());
         quote!({
-            let #tag: #wire = #value;
-            let #tag = #converted;
-            #checked
+            #setup
+            if let #result::Err(#error) = #put {
+                #failed;
+            }
         })
     };
-
+    let field_list = GUARDS.then(|| quote!(FieldList as _, FieldPieces as _, Fallback as _,));
     let protect = |field: &Member, value: TokenStream, mode: TokenStream| {
-        let mode = if field.secret || hidden {
+        let mode = if field.marked || hidden {
             quote!(true)
         } else {
             mode
@@ -303,18 +227,86 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         } else {
             quote!(#pakke::Encode::wipe)
         };
+        quote!(#pakke::Guard::new(#value, #wipe, #mode).protect())
+    };
+    let field_checks = |shape: &Shape| {
+        let fields = shape
+            .active()
+            .filter(|field| !whole::is_plain(field.wire()));
+        let checks = fields.map(|field| {
+            let (ty, at) = (field.wire(), body.at(name, shape, field));
+            let msg = format!(
+                "{at} can only be sent, there's something borrowed in its type. Decode into another struct that has a `String` for a `&str`, a `Vec<T>` for a `&[T]` and a `T` for a `&T` in there"
+            );
+            quote_spanned! {ty.span()=> const {
+                use #pakke::check_field as __pakke_check;
+                __pakke_check(#pakke::Field::<#ty>::READ, #msg)
+            };}
+        });
+        quote!(#(#checks)*)
+    };
+    let read_value = |field: &Member| {
+        let ty = field.wire();
+        let plain = convert::read(ty, &pakke, &source);
+        let get = if field.secret() {
+            let generic = is_generic(ty, &input.generics) && convert::pieces(ty, &pakke).is_none();
+            let secret = if generic {
+                quote!(#pakke::Secret::<#ty>::get_wiped(#source))
+            } else {
+                let reader = convert::field(ty, &pakke);
+                quote!(#reader.pakke_read_secret(#source))
+            };
+            quote!(if const { #pakke::has_marks::<#ty>() } { #plain } else { #secret })
+        } else {
+            plain
+        };
+
+        let get = convert::get_with_max_len(ty, field.max_len.as_ref(), get, &pakke, &source);
+        let value = read_or_fail(get, field);
+        let Some(wire) = &field.send_as else {
+            return value;
+        };
+
+        let converted = convert::decode(&field.ty, wire, quote!(#tag), &pakke, &tag, &source);
+        let converted = convert::hide(converted, wire, &pakke);
+        let checked = quote!(#pakke::Source::check(#source, #tag));
+        let checked = read_or_fail(checked, field);
         quote!({
-            #[allow(unused_imports)]
-            use #pakke::Fallback as _;
-            #pakke::Guard::new(#value, #wipe, #mode).protect()
+            let #tag: #wire = #value;
+            let #tag = #converted;
+            #checked
         })
     };
+    let read = |field: &Member| {
+        let value = read_value(field);
+        let Some(check) = check_field(field, quote!(&#tag)) else {
+            return value;
+        };
+
+        let (ty, name) = (&field.ty, field.label());
+        let wipe = GUARDS.then(|| {
+            let secret = quote!(#pakke::Source::is_secret(#source));
+            let guard = protect(field, quote!(&mut #tag), secret);
+            quote!(::core::mem::drop(#guard);)
+        });
+        quote!({
+            #[allow(unused_mut)]
+            let mut #tag: #ty = #value;
+            if let #result::Err(#error) = #pakke::Source::foreign(#source, || #check) {
+                #wipe
+                #pakke::Source::fail(#source, #error);
+                break #failed #name;
+            }
+            #tag
+        })
+    };
+    let get_with = !body.is_enum() && !hidden && options.check.is_none();
     let restore = |shape: &Shape, prefix: TokenStream, setup: TokenStream, leave: TokenStream| {
-        let mut reads = Vec::new();
+        let mut reads = vec![field_checks(shape)];
         let mut releases = Vec::new();
         let mut values = Vec::new();
 
-        for ((field, binding), guard) in shape.members.iter().zip(&bindings).zip(&guards) {
+        for (index, (field, binding)) in shape.members.iter().zip(&bindings).enumerate() {
             values.push(quote!(#binding));
             if field.skip {
                 reads.push(quote!(let #binding = ::core::default::Default::default();));
@@ -323,11 +315,12 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
             let ty = &field.ty;
             let value = read(field);
-            if !GUARDS {
+            if !GUARDS || index + 1 == shape.members.len() {
                 reads.push(quote!(let #binding: #ty = #value;));
                 continue;
             }
 
+            let guard = &guards[index];
             let secret = quote!(#pakke::Source::is_secret(#source));
             let protection = protect(field, quote!(&mut #binding), secret);
             reads.push(quote! {
@@ -338,178 +331,61 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         }
 
         let value = shape.construct(prefix, values);
-        let value = if variants.is_none() {
+        let value = if get_with {
             quote!(#with(#value))
         } else {
             value
         };
-        if shape.members.iter().all(|field| field.skip) {
+        if !shape.has_active() {
             return quote!(#(#reads)* #result::Ok(#value));
         }
 
-        let read = read_blamed(quote! {
+        let read = decode_fields(quote! {
             #(#reads)*
             #(#releases)*
             #leave
             return #result::Ok(#value);
         });
-        quote! {
-            #[allow(unused_imports)]
-            use ::core::mem::{#(drop as #bindings,)* #(drop as #guards,)*};
-            #setup
-            #read
-        }
+        quote!(#setup #read)
     };
 
-    let type_name = name.unraw().to_string();
+    let fieldless = body.fieldless();
     let wire = &sink;
-    let described = |shape: &Shape| {
-        let fields = active(shape).map(|field| {
-            let ty = field.wire();
-            let name = field.label();
-            let limit = match &field.max_len {
-                Some(max) => quote!(::core::option::Option::Some(const { #max })),
-                None => quote!(::core::option::Option::None),
-            };
-
-            if field.secret {
-                quote!(#wire.field::<#pakke::Secret<#ty>>(#name, #limit);)
-            } else {
-                quote!(#wire.field::<#ty>(#name, #limit);)
-            }
-        });
-
-        quote!(#(#fields)*)
-    };
-    let of = unseen(&input.generics, &shapes).into_iter();
-    let of = of.map(|param| match param {
-        GenericParam::Const(param) => param.ident.to_token_stream(),
-        GenericParam::Type(TypeParam { ident, .. }) => quote!(#pakke::marker::<#ident>()),
-        GenericParam::Lifetime(_) => TokenStream::new(),
-    });
-    let of = quote!(&[#(&#of),*]);
-    let fieldless = shapes.iter().all(|shape| shape.members.is_empty());
-    let wire_shape = match &variants {
-        None => {
-            let fields = described(&shapes[0]);
-            quote! {
-                #wire.record("struct", #type_name, #of);
-                #fields
-            }
-        }
-        Some(variants) if fieldless => {
-            let names = variants.iter().map(|variant| variant.unraw().to_string());
-            quote!(#wire.unit_variants(#type_name, #of, &[#(#names),*]);)
-        }
-        Some(variants) => {
-            let variants = variants.iter().zip(&shapes).map(|(variant, shape)| {
-                let variant = variant.unraw().to_string();
-                let fields = described(shape);
-                quote! {
-                    #wire.variant(#variant);
-                    #fields
-                    #wire.end_variant();
-                }
-            });
-            quote! {
-                #wire.record("enum", #type_name, #of);
-                #(#variants)*
-            }
-        }
-    };
-
-    let sizes = shapes.iter().map(|shape| {
-        let fields = shape.members.iter().map(|field| {
-            let ty = &field.ty;
-            if field.skip {
-                convert::size(ty, &pakke)
-            } else if field.send_as.is_some() {
-                let size = convert::size(ty, &pakke);
-                quote!(#pakke::convert::inline_size(#size))
-            } else {
-                quote!(<#ty as #pakke::Encode>::INLINE)
-            }
-        });
-        quote!(&[#(#fields),*])
-    });
-    // An enum always has an index to go through, so one with a single variant can't be free.
-    let index = match &variants {
-        Some(variants) if variants.len() == 1 => quote!(&[],),
-        Some(_) | None => TokenStream::new(),
-    };
-    let inline = quote!(#pakke::aggregate_size::<Self>(<Self as #pakke::Encode>::BORROWS, <Self as #pakke::Encode>::ALIGN, &[#index #(#sizes),*]));
-    let borrows = shapes.iter().flat_map(|shape| &shape.members).map(|field| {
-        let ty = &field.ty;
-        if field.skip || field.send_as.is_some() {
-            let borrows = Borrows::of(ty).any();
-            quote!(#borrows)
-        } else {
-            quote!(<#ty as #pakke::Encode>::BORROWS)
-        }
-    });
-    let borrows = quote!(false #(|| #borrows)*);
-    let hides = input.generics.lifetimes().next().is_some()
-        || input.generics.type_params().next().is_some()
-        || shapes
-            .iter()
-            .flat_map(active)
-            .any(|field| Borrows::of(&field.ty).any());
-    let align = hides.then(|| {
-        let fields = shapes.iter().flat_map(active).map(Member::wire);
-        quote! {
-            const ALIGN: ::core::primitive::usize = #pakke::alignment::<Self>(
-                <Self as #pakke::Encode>::BORROWS,
-                &[#(<#fields as #pakke::Encode>::ALIGN),*],
-            );
-        }
-    });
-
-    let stacks = shapes.iter().map(|shape| {
-        let fields = active(shape).map(|field| {
-            let ty = field.wire();
-            match field.send_as {
-                // The conversion can call decode again.
-                Some(_) => quote!(<#ty as #pakke::Encode>::STACK.saturating_add(1)),
-                None => quote!(<#ty as #pakke::Encode>::STACK),
-            }
-        });
-        quote!(&[#(#fields),*])
-    });
-    // What gets converted is on the stack next to the field.
-    let converted = shapes.iter().flat_map(|shape| &shape.members);
-    let converted: Vec<_> = converted
-        .filter_map(|field| {
-            let wire = field.send_as.as_ref()?;
-            Some(quote!(.saturating_add(<#wire as #pakke::Encode>::INLINE)))
-        })
-        .collect();
-    // With opt-level "z" a conversion that calls decode again leaves a few more copies of it there.
-    let copies = (!converted.is_empty()).then(|| quote!(/ 2 * 3));
-    let table = match &variants {
-        Some(_) => quote!(.saturating_add(#pakke::TABLE_STACK)),
-        None => TokenStream::new(),
-    };
-    let own = quote!(<Self as #pakke::Encode>::INLINE #(#converted)* #table #copies);
-    let stack = quote!(#pakke::stack_size(#own, &[#(#stacks),*]));
+    let wire_shape = layout::wire_shape(name, body, &input.generics, &options, wire, &pakke);
+    let limits = layout::limits(name, body, hidden, &pakke);
+    let layout::Memory {
+        inline,
+        stack,
+        borrows,
+        align,
+    } = layout::memory(body, &input.generics, &pakke);
 
     let slot = |field: &Member| {
-        if field.secret {
-            return quote!(#pakke::Slots::STREAM);
-        }
-
         let ty = field.wire();
-        quote!(<#ty as #pakke::Encode>::SLOTS)
+        let slots = quote!(<#ty as #pakke::Encode>::SLOTS);
+        match field.secret() {
+            true => quote!(if #pakke::has_marks::<#ty>() { #slots } else { #pakke::Slots::STREAM }),
+            false => slots,
+        }
     };
     let slots = |shape: &Shape| {
-        let slots = active(shape).map(slot);
-        quote!(#pakke::Slots::sum(&[#(#slots),*]))
+        let slots: Vec<_> = shape.active().map(slot).collect();
+        match slots.as_slice() {
+            [] => quote!(#pakke::Slots::NONE),
+            [only] => only.clone(),
+            _ => quote!(#pakke::Slots::sum(&[#(#slots),*])),
+        }
     };
     let columns = |shape: &Shape| {
-        let columns = active(shape).map(|field| {
+        let columns = shape.active().map(|field| {
             let name = field.label();
             let ty = field.wire();
-            if field.secret {
-                quote!((#name, <#pakke::Secret::<#ty> as #pakke::Encode>::columns))
+            if field.secret() {
+                quote!((#name, if const { #pakke::has_marks::<#ty>() } {
+                    <#ty as #pakke::Encode>::columns
+                } else {
+                    <#pakke::Secret::<#ty> as #pakke::Encode>::columns
+                }))
             } else {
                 quote!((#name, <#ty as #pakke::Encode>::columns))
             }
@@ -517,7 +393,6 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         quote!(#walk.fields(::core::any::type_name::<Self>(), &[#(#columns),*]))
     };
 
-    let packed = is_packed(&input.attrs)?;
     let type_slots;
     let type_columns;
     let put;
@@ -526,75 +401,32 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let mut put_block = None;
     let mut empty = None;
 
-    match &variants {
-        None => {
-            let shape = &shapes[0];
+    match body {
+        Body::Struct(shape) => {
             type_slots = slots(shape);
             type_columns = columns(shape);
             get = restore(shape, quote!(Self), TokenStream::new(), TokenStream::new());
 
-            if packed {
-                // With one on a `&'a str` rustc also wants to use it for every other `&str`.
-                let fields = active(shape).map(|field| &field.ty);
-                let fields = fields.filter(|ty| is_generic(ty, &input.generics));
-                for ty in fields.filter(|ty| !Borrows::of(ty).any()) {
-                    for generics in [&mut encode_generics, &mut generics] {
-                        generics
-                            .make_where_clause()
-                            .predicates
-                            .push(parse_quote!(#ty: ::core::marker::Copy));
-                    }
-                }
-            }
-
-            if packed
-                && let Some(field) = active(shape).find(|field| {
-                    !field.secret && field.max_len.is_some() && field.send_as.is_none()
-                })
-            {
-                return Err(syn::Error::new_spanned(
-                    &field.ty,
-                    "packed structs send Copy fields, there's no length for max_len to check",
-                ));
-            }
-
-            let writes = active(shape).zip(&bindings).map(|(field, binding)| {
+            let writes = shape.active().map(|field| {
                 let member = &field.name;
-                if !packed {
-                    return write(field, quote!(&self.#member));
-                }
-
-                let guard = GUARDS.then(|| {
-                    let secret = quote!(#pakke::Sink::is_secret(#sink));
-                    let guard = protect(field, quote!(&mut #binding), secret);
-                    quote!(let #binding = #guard;)
-                });
-                let value = if GUARDS {
-                    quote!(&*#binding)
-                } else {
-                    quote!(&#binding)
-                };
-                let write = write(field, value);
-                quote!({
-                    #[allow(unused_mut)]
-                    let mut #binding = #pakke::convert::copy(self.#member);
-                    #guard
-                    #write
-                })
+                write(field, quote!(&self.#member))
             });
-            put = if active(shape).next().is_none() {
+            put = if !shape.has_active() {
                 quote!(#result::Ok(()))
             } else {
-                blamed(quote!(#(#writes)* return #result::Ok(());))
+                encode_fields(quote!(#(#writes)* return #result::Ok(());))
             };
 
-            let numbers = !active(shape).any(|field| is_never_numbers(field.wire()));
-            if numbers && !packed && !hidden && active(shape).next().is_some() {
-                let writes = active(shape).map(|field| {
+            let numbers = !shape.active().any(|field| is_non_numeric(field.wire()));
+            if numbers && !hidden && options.check.is_none() && shape.has_active() {
+                let writes = shape.active().map(|field| {
                     let member = &field.name;
                     let ty = field.wire();
 
-                    let plain = !field.secret && field.max_len.is_none() && field.send_as.is_none();
+                    let plain = !field.marked
+                        && field.max_len.is_none()
+                        && field.send_as.is_none()
+                        && field.check.is_none();
                     let put = if plain {
                         quote!(<#ty as #pakke::Encode>::put_block(#rows.clone().map(|#tag| &#tag.#member), #block))
                     } else {
@@ -604,13 +436,13 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                         quote!(#block.each(#slots, #rows.clone(), |#row, #sink| { #setup #put }))
                     };
 
-                    let put = ok_or(put, blame(field));
-                    quote!(#put;)
+                    let failed = field_error(field);
+                    quote!(if let #result::Err(#error) = #put { #failed; })
                 });
-                put_block = Some(blamed(quote!(#(#writes)* return #result::Ok(());)));
+                put_block = Some(encode_fields(quote!(#(#writes)* return #result::Ok(());)));
             }
 
-            // A `RangeInclusive` only gets wiped when there's an `empty` to put in it.
+            // Without an `empty` a `RangeInclusive` of this type never gets wiped.
             if (numbers || GUARDS) && shape.members.iter().all(|field| field.send_as.is_none()) {
                 let values = shape.members.iter().map(|field| match field.skip {
                     true => {
@@ -623,54 +455,32 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                     }
                     false => quote!(#pakke::Encode::empty()?),
                 });
-                let value = shape.construct(quote!(Self), values.collect());
-                empty = Some(quote! {
-                    fn empty() -> ::core::option::Option<Self> {
-                        ::core::option::Option::Some(#value)
-                    }
-                });
+                empty = Some(shape.construct(quote!(Self), values.collect()));
             }
 
-            let wipes = active(shape).map(|field| {
+            let wipes = shape.active().map(|field| {
                 let member = &field.name;
-                if !packed {
-                    let guard = protect(field, quote!(&mut self.#member), quote!(#secret));
-                    return quote!(::core::mem::drop(#guard););
-                }
-
-                let guard = protect(field, quote!(&mut #tag), quote!(#secret));
-                quote!({
-                    let mut #tag = #pakke::convert::copy(self.#member);
-                    ::core::mem::drop(#guard);
-                    self.#member = #tag;
-                })
+                let guard = protect(field, quote!(&mut self.#member), quote!(#secret));
+                quote!(::core::mem::drop(#guard);)
             });
             wipe = quote!(#(#wipes)*);
         }
-        Some(variants) if variants.is_empty() => {
+        Body::Enum(variants) if variants.is_empty() => {
             type_slots = quote!(#pakke::Slots::NONE);
             type_columns = TokenStream::new();
             put = quote!(match *self {});
             get = quote!(#result::Err(#pakke::Source::fail(#source, #pakke::PakError::empty_enum::<Self>())));
             wipe = TokenStream::new();
         }
-        Some(variants) => {
+        Body::Enum(variants) => {
             let count = Literal::usize_unsuffixed(variants.len());
-            let groups = shapes
-                .iter()
-                .filter(|shape| active(shape).next().is_some())
-                .count();
+            let groups = variants.iter().filter(|shape| shape.has_active()).count();
             let groups = Literal::usize_unsuffixed(groups);
             type_slots = quote!(#pakke::Slots::variants(#count, #groups));
 
-            let mut bare = variants.iter().zip(&shapes);
-            if let Some((variant, shape)) = bare.find(|(_, shape)| shape.members.is_empty()) {
-                let value = shape.construct(quote!(Self::#variant), Vec::new());
-                empty = Some(quote! {
-                    fn empty() -> ::core::option::Option<Self> {
-                        ::core::option::Option::Some(#value)
-                    }
-                });
+            if let Some(shape) = variants.iter().find(|shape| shape.members.is_empty()) {
+                let variant = &shape.name;
+                empty = Some(shape.construct(quote!(Self::#variant), Vec::new()));
             }
 
             let mut writes = Vec::new();
@@ -678,8 +488,9 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             let mut wipes = Vec::new();
             let mut inner = Vec::new();
 
-            for (index, (variant, shape)) in variants.iter().zip(&shapes).enumerate() {
-                let index = Literal::usize_unsuffixed(index);
+            for (number, shape) in variants.iter().enumerate() {
+                let variant = &shape.name;
+                let index = Literal::usize_unsuffixed(number);
                 let pattern = shape
                     .members
                     .iter()
@@ -691,7 +502,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                     .collect();
                 let pattern = shape.construct(quote!(Self::#variant), pattern);
 
-                if active(shape).next().is_none() {
+                if !shape.has_active() {
                     let value = restore(
                         shape,
                         quote!(Self::#variant),
@@ -723,13 +534,12 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
                 let puts = fields.map(|(field, binding)| write(field, quote!(#binding)));
                 let enter = quote!(#pakke::Sink::enter(#sink, #group, const { #slots }));
-                let enter = ok_or(enter, quote!(break #stuck (#error, "tag")));
-                // Debug builds give every variable in a function its own stack space, so without a closure
-                // each nested enum pays for all its variants.
+                let enter = ok_or(enter, quote!(break #variant_failed (#error, "tag")));
+                // Without the closure a debug build reserves stack space for every variant at once.
                 writes.push(quote! {
                     #pattern => {
                         let #tag = |#sink: &mut #through| -> #result<(), (#pakke::PakError, &'static ::core::primitive::str)> {
-                            #result::Err(#stuck: {
+                            #result::Err(#variant_failed: {
                                 #pakke::Sink::tag::<#count, #groups>(#sink, #index);
                                 let #place = #enter;
                                 #(#puts)*
@@ -771,11 +581,19 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             } else if inner.is_empty() {
                 quote!(match self { #(#writes)* } #result::Ok(()))
             } else {
-                blamed(quote!(match self { #(#writes)* } return #result::Ok(());))
+                encode_fields(quote!(match self { #(#writes)* } return #result::Ok(());))
             };
         }
     }
-    let read = |function: TokenStream, body: TokenStream| {
+
+    let empty = empty.map(|value| {
+        quote! {
+            fn empty() -> ::core::option::Option<Self> {
+                ::core::option::Option::Some(#value)
+            }
+        }
+    });
+    let read_method = |function: TokenStream, body: TokenStream| {
         quote! {
             #[inline]
             fn #function<#bytes, #through: #pakke::Source<#bytes>>(#source: &mut #through) -> #result<Self, #pakke::Failed> {
@@ -783,45 +601,67 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     };
-    let get = match &variants {
-        Some(_) if hidden => read(quote!(get_open), get),
-        Some(_) => read(quote!(get_from), get),
-        None if hidden => read(
-            quote!(get_open),
-            quote! {
-                let #with = |#tag| #tag;
-                #get
-            },
-        ),
-        None => {
-            let from = read(
-                quote!(get_from),
-                quote!(<Self as #pakke::Pak>::get_with(#source, |#tag| #tag)),
-            );
-            quote! {
-                #from
-
-                #[inline]
-                fn get_with<#bytes, #through: #pakke::Source<#bytes>, #made>(
-                    #source: &mut #through,
-                    #with: impl ::core::ops::FnOnce(Self) -> #made,
-                ) -> #result<#made, #pakke::Failed> {
-                    #get
-                }
-            }
-        }
+    let itself_type: Type = parse_quote!(Self);
+    let plain = options.check.is_some()
+        && body
+            .active()
+            .all(|field| !field.secret() && whole::is_plain(field.wire()));
+    let check = |value: TokenStream| {
+        let check = convert::check(options.check.as_ref()?, &itself_type, value, &row, &pakke);
+        Some(match plain {
+            true => check,
+            false => convert::hide(check, &itself_type, &pakke),
+        })
     };
-    let get_secret = hidden.then(|| {
-        read(
+    let put = match check(quote!(self)) {
+        Some(check) => quote! {
+            if let #result::Err(#error) = #pakke::Sink::foreign(#sink, || #check) {
+                return #result::Err(#error);
+            }
+            #put
+        },
+        None => put,
+    };
+    let get = match check(quote!(&#tag)) {
+        Some(check) => quote! {
+            let #tag = |#source: &mut #through| -> #result<Self, #pakke::Failed> {
+                #get
+            };
+            let #tag = #tag(#source)?;
+            let #error = #pakke::Source::foreign(#source, || #check);
+            #pakke::convert::read_checked(&*#source, #tag, #error)
+        },
+        None => get,
+    };
+    let get = if hidden {
+        let open = read_method(quote!(get_open), get);
+        let from = read_method(
             quote!(get_from),
             quote!(#pakke::Secret::<Self>::get(#source)),
-        )
-    });
-    let wipe = GUARDS.then(|| {
+        );
+        quote!(#open #from)
+    } else if get_with {
+        let from = read_method(
+            quote!(get_from),
+            quote!(<Self as #pakke::Pak>::get_with(#source, |#tag| #tag)),
+        );
+        quote! {
+            #from
+
+            #[inline]
+            fn get_with<#bytes, #through: #pakke::Source<#bytes>, #output>(
+                #source: &mut #through,
+                #with: impl ::core::ops::FnOnce(Self) -> #output,
+            ) -> #result<#output, #pakke::Failed> {
+                #get
+            }
+        }
+    } else {
+        read_method(quote!(get_from), get)
+    };
+    let wipe = (GUARDS && !fieldless).then(|| {
         quote! {
             fn wipe(&mut self, #secret: ::core::primitive::bool) {
-                #[allow(unused_imports)]
-                use ::core::mem::{#(drop as #bindings),*};
                 #wipe
             }
         }
@@ -842,64 +682,101 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         }
     });
 
-    let parts = shapes.iter().flat_map(active).map(|field| {
+    let parts = body.active().map(|field| {
         let ty = field.wire();
-        match field.secret {
+        match field.secret() {
             true if is_generic(ty, &input.generics) => {
-                quote!(#source.part::<#pakke::Secret<#ty>>();)
+                quote! {
+                    if const { #pakke::has_marks::<#ty>() } {
+                        #source.part::<#ty>();
+                    } else {
+                        #source.part::<#pakke::Secret<#ty>>();
+                    }
+                }
             }
-            true => quote!((&&#pakke::Field::<#ty>::NEW).pakke_part_secret(#source);),
+            true => quote! {
+                if const { #pakke::has_marks::<#ty>() } {
+                    #pakke::Field::<#ty>::pakke_part(#source);
+                } else {
+                    (&&#pakke::Field::<#ty>::NEW).pakke_part_secret(#source);
+                }
+            },
             false => quote!(#pakke::Field::<#ty>::pakke_part(#source);),
         }
     });
-    let parts = quote!(#(#parts)*);
+    let parts = (!fieldless && !sent_only).then(|| {
+        quote! {
+            fn parts(#source: &mut impl #pakke::Parts) {
+                #(#parts)*
+            }
+        }
+    });
 
-    // A default can have a secret in it, so it gets wiped like a value that's half read.
-    let keep = |ty: TokenStream, value: TokenStream, guard: Option<TokenStream>| match guard {
+    let bind = |ty: TokenStream, value: TokenStream, guard: Option<TokenStream>| match guard {
         Some(guard) => {
-            let made = quote! {
+            let setup_default = quote! {
                 let mut #row: #ty = #value;
                 let #row = #guard;
             };
-            (made, quote!(&*#row))
+            (setup_default, quote!(&*#row))
         }
         None => (quote!(let #row: #ty = #value;), quote!(&#row)),
     };
 
     let mut places = Vec::new();
-    let mut whole = Vec::new();
-    let mut whole_puts = Vec::new();
+    let mut resets = Vec::new();
+    let mut tries = Vec::new();
+    let mut from_struct = Vec::new();
+    let mut struct_puts = Vec::new();
     let mut defaults = Vec::new();
     let mut plain_defaults = Vec::new();
     for (variant, shape) in shapes.iter().enumerate() {
-        for (index, field) in active(shape).enumerate() {
-            let value = match &field.missing {
-                Some(Missing::Value(value)) => value.to_token_stream(),
-                Some(Missing::Default) => quote!(::core::default::Default::default()),
-                None if options.default.is_some() && variants.is_none() => TokenStream::new(),
-                None => continue,
-            };
+        for (index, field) in shape.active().enumerate() {
+            if field.missing.is_none() && !field.reset {
+                continue;
+            }
+
             let (variant, index) = (
                 Literal::usize_unsuffixed(variant),
                 Literal::usize_unsuffixed(index),
             );
-            places.push(quote!((#variant, #index)));
-
-            let otherwise = quote!(return #result::Err(#error));
-            let member = &field.name;
-            if value.is_empty() {
-                let value = match packed {
-                    true => quote!(&#pakke::convert::copy(#row.#member)),
-                    false => quote!(&#row.#member),
-                };
-                let (setup, put) = send(field, value, otherwise);
-                whole.push(index.clone());
-                whole_puts.push(quote!(#block.put(#index, |#sink| { #setup #put })?;));
-                continue;
+            let place = quote!((#variant, #index));
+            if field.missing.is_some() {
+                places.push(place.clone());
+            }
+            if field.reset {
+                let (ty, value) = (&field.ty, read(field));
+                let guard = GUARDS.then(|| {
+                    let secret = quote!(#pakke::Source::is_secret(#source));
+                    protect(field, quote!(&mut #tag), secret)
+                });
+                tries.push(quote! {
+                    #place => {
+                        #[allow(unused_mut)]
+                        let mut #tag: #ty = #value;
+                        #guard;
+                    }
+                });
+                resets.push(place);
             }
 
+            let otherwise = quote!(return #result::Err(#error));
+            let value = match &field.missing {
+                Some(Missing::FromStruct) => {
+                    let member = &field.name;
+                    let (setup, put) = send(field, quote!(&#row.#member), otherwise);
+                    from_struct.push(index.clone());
+                    struct_puts.push(quote!(#block.put(#index, |#sink| { #setup #put })?;));
+                    continue;
+                }
+                Some(Missing::Value(value)) => value.to_token_stream(),
+                Some(Missing::Default) | None => {
+                    quote_spanned!(field.ty.span()=> ::core::default::Default::default())
+                }
+            };
+
             let ty = &field.ty;
-            // Nobody can wipe the type of an `as`, and a literal is in the program anyway.
+            // With `as` the original type might have no wipe. Literals are in the binary anyway.
             let literal = matches!(&field.missing, Some(Missing::Value(Expr::Lit(_))));
             let guard = (GUARDS && field.send_as.is_none() && !literal)
                 .then(|| protect(field, quote!(&mut #row), quote!(false)));
@@ -910,89 +787,67 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 && !names.contains("Self")
                 && !params.any(|param| names.contains(&param.unraw().to_string()));
 
-            let (made, value) = keep(quote!(#ty), value, guard);
+            let (setup_default, value) = bind(quote!(#ty), value, guard);
             let (setup, put) = send(field, value, otherwise);
             let default = quote! {
                 if #block.wants(#variant, &[#index]) {
-                    #made
+                    #setup_default
                     #block.put(#index, |#sink| { #setup #put })?;
                 }
             };
-            // A test can try these without knowing the `T`.
             if is_plain {
                 plain_defaults.push(default.clone());
             }
             defaults.push(default);
         }
     }
-    let (made, value) = keep(
-        quote!(Self),
-        quote!(::core::default::Default::default()),
-        (GUARDS && !fieldless)
-            .then(|| quote!(#pakke::Guard::new(&mut #row, #pakke::Encode::wipe, false))),
-    );
-    if !whole.is_empty() {
-        defaults.push(quote! {
-            if #block.wants(0, &[#(#whole),*]) {
-                #made
-                #(#whole_puts)*
-            }
-        });
-    }
-    if options.default.is_some() && variants.is_some() {
-        places.push(quote!(#pakke::Defaults::WHOLE));
-        defaults.push(quote! {
-            #block.put_whole(|#sink| {
-                #made
-                #pakke::Encode::put_in(#value, #sink)
-            })?;
-        });
-    }
-    let only = sent_only.then(|| {
-        quote!(
-            const SENT_ONLY: ::core::primitive::bool = true;
-        )
-    });
-    let skipped = shapes.iter().flat_map(|shape| &shape.members);
-    let skipped = skipped.filter(|field| field.skip).map(|field| &field.ty);
-    let skipped: Vec<_> = skipped.collect();
-    let skips = (!skipped.is_empty()).then(|| {
-        quote! {
-            const SKIPS: ::core::primitive::bool = false #(|| ::core::mem::size_of::<#skipped>() > 0)*;
-        }
-    });
-    let whole = quote!(#pakke::Defaults::WHOLE.0, #pakke::Defaults::WHOLE.1);
-    let mut was: Vec<_> = options
-        .was
-        .iter()
-        .map(|name| quote!((#whole, #name)))
-        .collect();
-    for (variant, names) in variants_were.iter().enumerate() {
-        let variant = Literal::usize_unsuffixed(variant);
-        was.extend(
-            names
-                .iter()
-                .map(|name| quote!((#variant, #pakke::Defaults::VARIANT, #name))),
+
+    let enum_default = options.default.is_some() && body.is_enum();
+    if enum_default || !from_struct.is_empty() {
+        let guard = (GUARDS && !fieldless)
+            .then(|| quote!(#pakke::Guard::new(&mut #row, #pakke::Encode::wipe, false)));
+        let (setup_default, value) = bind(
+            quote!(Self),
+            quote!(::core::default::Default::default()),
+            guard,
         );
-    }
-    for (variant, shape) in shapes.iter().enumerate() {
-        let variant = Literal::usize_unsuffixed(variant);
-        for (index, field) in active(shape).enumerate() {
-            let index = Literal::usize_unsuffixed(index);
-            was.extend(
-                field
-                    .was
-                    .iter()
-                    .map(|name| quote!((#variant, #index, #name))),
-            );
+
+        if enum_default {
+            places.push(quote!(#pakke::Defaults::WHOLE));
+            defaults.push(quote! {
+                #block.put_whole(|#sink| {
+                    #setup_default
+                    #pakke::Encode::put_in(#value, #sink)
+                })?;
+            });
+        } else {
+            defaults.push(quote! {
+                if #block.wants(0, &[#(#from_struct),*]) {
+                    #setup_default
+                    #(#struct_puts)*
+                }
+            });
         }
     }
-    let was = (!was.is_empty()).then(|| {
+
+    let try_field = (!tries.is_empty()).then(|| {
+        let tried = decode_fields(quote! {
+            match #row {
+                #(#tries)*
+                _ => {}
+            }
+            return #result::Ok(());
+        });
         quote! {
-            const WAS: &'static [(::core::primitive::usize, ::core::primitive::usize, &'static ::core::primitive::str)] = &[#(#was),*];
+            fn try_field(
+                #row: (::core::primitive::usize, ::core::primitive::usize),
+                #source: &mut #pakke::Reader<'_>,
+            ) -> #result<(), #pakke::Failed> {
+                #tried
+            }
         }
     });
-    let has_defaults = !sent_only && !places.is_empty();
+    let has_defaults = !sent_only && (!places.is_empty() || !resets.is_empty());
     let has_params = input.generics.type_params().next().is_some();
     let put_defaults = |name: TokenStream, defaults: &[TokenStream]| {
         quote! {
@@ -1013,6 +868,34 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     let places = has_defaults.then(|| {
         quote! {
             const DEFAULTS: &'static [(::core::primitive::usize, ::core::primitive::usize)] = &[#(#places),*];
+            const RESETS: &'static [(::core::primitive::usize, ::core::primitive::usize)] = &[#(#resets),*];
+        }
+    });
+
+    let was = layout::old_names(body, &options, &pakke);
+    let max_bytes = options.max_len.map(|max| {
+        quote!(
+            const MAX_BYTES: ::core::primitive::usize = #max;
+        )
+    });
+    let max_items = options.max_items.map(|max| {
+        quote!(
+            const MAX_ITEMS: ::core::primitive::usize = #max;
+        )
+    });
+    let only = sent_only.then(|| {
+        quote!(
+            const SENT_ONLY: ::core::primitive::bool = true;
+        )
+    });
+    let skipped: Vec<_> = body
+        .fields()
+        .filter(|field| field.skip)
+        .map(|field| &field.ty)
+        .collect();
+    let skips = (!skipped.is_empty()).then(|| {
+        quote! {
+            const SKIPS: ::core::primitive::bool = false #(|| ::core::mem::size_of::<#skipped>() > 0)*;
         }
     });
 
@@ -1030,7 +913,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
             #[inline]
             fn put_in<#through: #pakke::Sink>(&self, #sink: &mut #through) -> #result<(), #pakke::PakError> {
-                #pakke::Secret::<Self>::put(self, #sink, ::core::primitive::usize::MAX)
+                #pakke::Secret::<Self>::put(self, #sink)
             }
         }
     } else {
@@ -1051,8 +934,8 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     } else {
         quote!(put_in)
     };
-    let wiped = shapes.iter().flat_map(active).filter(|field| {
-        (hidden || field.secret)
+    let wiped = body.active().filter(|field| {
+        (hidden || field.secret())
             && !Borrows::of(&field.ty).any()
             && !is_generic(&field.ty, &input.generics)
     });
@@ -1060,65 +943,94 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         let mut ty = field.ty.clone();
         Static.visit_type_mut(&mut ty);
 
+        let marks = (!hidden).then(|| quote!(|| #pakke::has_marks::<#ty>()));
         quote_spanned!(ty.span()=> const _: () = {
             #[allow(unused_imports)]
             use #pakke::{NotZeroize as _, check_wiped as __pakke_check};
-            __pakke_check(#pakke::Field::<#ty>::READ, #pakke::Wiped::<#ty>::WIPED)
+            __pakke_check(#pakke::Field::<#ty>::READ, #pakke::Wiped::<#ty>::WIPED #marks)
         };)
     });
-    let open = shapes.iter().flat_map(active).filter_map(|field| {
-        let wire = field.send_as.as_ref()?;
-        GUARDS.then(|| convert::converted(&field.ty, wire))
-    });
-    let (generic, open): (Vec<_>, Vec<_>) = open.partition(|ty| is_generic(ty, &input.generics));
-    let check_open = |ty: &Type| {
-        quote_spanned!(ty.span()=> {
-            #[allow(unused_imports)]
-            use #pakke::{Open as _, check_open as __pakke_check};
-            __pakke_check(#pakke::Hides::<#ty>::HIDES)
+    let open = shapes.iter().flat_map(|shape| {
+        shape.active().filter_map(move |field| {
+            let ty = convert::converted(&field.ty, field.send_as.as_ref()?);
+            GUARDS.then(|| (ty, body.at(name, shape, field)))
         })
-    };
-    let open = open.into_iter().map(|ty| {
+    });
+    let (generic, open): (Vec<_>, Vec<_>) =
+        open.partition(|(ty, _)| is_generic(ty, &input.generics));
+    let open = open.into_iter().map(|(ty, at)| {
         let mut ty = ty.clone();
         Static.visit_type_mut(&mut ty);
 
-        let check = check_open(&ty);
+        let check = convert::check_open(&ty, &at, &pakke);
         quote_spanned!(ty.span()=> const _: () = #check;)
     });
-    // Only a T that has to be `Encode` for something else says if it's a secret.
     let inline = if generic.is_empty() {
         inline
     } else {
-        let checks = generic.into_iter().map(check_open);
+        let checks = generic
+            .into_iter()
+            .map(|(ty, at)| convert::check_open(ty, &at, &pakke));
         quote!({ #(#checks;)* #inline })
     };
-    let slices = shapes.iter().flat_map(active);
-    let slices = slices.filter_map(|field| slice_item(field.wire()));
-    let slices = slices.filter(|ty| !is_generic(ty, &input.generics));
+    let slices = body
+        .active()
+        .filter_map(|field| slice_item(field.wire()))
+        .filter(|ty| !is_generic(ty, &input.generics));
     let slices = slices.map(|ty| {
         let mut ty = ty.clone();
         Static.visit_type_mut(&mut ty);
         quote_spanned!(ty.span()=> const _: () = #pakke::check_sent::<#ty>();)
     });
-    let checks = quote!(#(#slices)* #(#wiped)* #(#open)*);
-    let wipe_import = (hidden || shapes.iter().flat_map(active).any(|field| field.secret)).then(
-        || quote!(#[allow(unused_imports)] use #pakke::{FieldSecret as _, Wipe as __PakkeWipe};),
-    );
-
-    let (_, _, encode_bounds) = encode_generics.split_for_impl();
-    let (implementation, arguments, bounds) = generics.split_for_impl();
-    // A const in the caller's scope can turn a parameter into a pattern. We shadow it unless the bounds contain macros.
-    let opaque_bounds =
-        macro_syntax && names::collect(quote!(#implementation #bounds), &mut HashSet::new());
-    let parameter_imports = (!opaque_bounds).then(|| {
-        let names = [
-            &sink, &source, &tag, &secret, &walk, &error, &place, &rows, &row, &block,
-        ];
-        quote! {
-            #[allow(unused_imports)]
-            use ::core::mem::{#(drop as #names),*};
-        }
+    let is_open = |field: &Member| {
+        !field.skip && !field.marked && field.send_as.is_none() && whole::is_plain(&field.ty)
+    };
+    let secret_check = (!hidden && body.fields().all(is_open))
+        .then(|| whole::check_secret_declared(name, &input.generics, &pakke))
+        .flatten();
+    let read_checks = (!sent_only).then(|| {
+        let fields = body.active().map(Member::wire);
+        whole::check_read(fields, &input.generics, bounded, &pakke)
     });
+    let checks = quote!(#(#slices)* #(#wiped)* #(#open)* #secret_check #read_checks);
+    let wipe_import = (hidden || body.active().any(Member::secret))
+        .then(|| quote!(#[allow(unused_imports)] use #pakke::FieldSecret as _;));
+
+    let sent = sent_bytes(
+        name,
+        &input.generics,
+        options.bound.as_deref(),
+        body,
+        hidden,
+        &pakke,
+    );
+    let unmarked = sent.checks;
+    let inline = match &*sent.generic_checks {
+        [] => inline,
+        checks => quote!({ #(#checks;)* #inline }),
+    };
+    let (bytes_type, shows) = bytes_of(
+        &sent.sources,
+        &mut encode_generics,
+        &mut generics,
+        &sent_param,
+        &pakke,
+    );
+    let bytes_type = match sent.secret {
+        true => quote!(#pakke::PakSecretBytes),
+        false => bytes_type,
+    };
+
+    let (encode_implementation, _, encode_bounds) = encode_generics.split_for_impl();
+    let (implementation, arguments, bounds) = generics.split_for_impl();
+    let mut parameters = vec![
+        &sink, &source, &tag, &secret, &walk, &error, &place, &rows, &row, &block, &with,
+    ];
+    parameters.extend(&bindings);
+    if GUARDS {
+        parameters.extend(&guards);
+    }
+    let parameter_imports = names.shadow(quote!(#implementation #bounds), &parameters);
 
     let decode = if sent_only {
         quote! {
@@ -1128,19 +1040,19 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         }
     } else {
         quote! {
-            fn parts(#source: &mut impl #pakke::Parts) {
-                #parts
-            }
+            #parts
 
             #get
 
-            #get_secret
-
             #generic_defaults
+
+            #try_field
         }
     };
 
     Ok(quote! {
+        #conversions
+
         #deprecated
         const _: () = {
             #parameter_imports
@@ -1149,14 +1061,21 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             use #pakke::{#field_list SentOnly as _};
 
             #checks
+            #unmarked
 
             #[allow(unused_variables)]
-            impl #implementation #pakke::Encode for #name #arguments #encode_bounds {
+            impl #encode_implementation #pakke::Encode for #name #arguments #encode_bounds {
+                type Bytes = #bytes_type;
+
                 const INLINE: ::core::primitive::usize = #inline;
                 const STACK: ::core::primitive::usize = #stack;
                 const HANDWRITTEN: ::core::primitive::bool = false;
+                const SHOWS: ::core::primitive::bool = #shows;
                 const BORROWS: ::core::primitive::bool = #borrows;
+                const MOST: #pakke::Most = #limits;
                 #align
+                #max_bytes
+                #max_items
                 #only
                 #skips
                 #was
@@ -1166,8 +1085,6 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
 
                 #[inline]
                 fn #put_name<#through: #pakke::Sink>(&self, #sink: &mut #through) -> #result<(), #pakke::PakError> {
-                    #[allow(unused_imports)]
-                    use ::core::mem::{#(drop as #bindings),*};
                     #put
                 }
 
@@ -1198,19 +1115,8 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
-/// An item outside the impl doesn't know its lifetimes.
-struct Static;
-impl VisitMut for Static {
-    fn visit_lifetime_mut(&mut self, lifetime: &mut Lifetime) {
-        *lifetime = Lifetime::new("'static", lifetime.span());
-    }
-
-    fn visit_type_fn_ptr_mut(&mut self, _: &mut syn::TypeFnPtr) {}
-}
-
-/// A struct with one of these never gets to `put_block` or `empty`, and rustc spends a lot of time on both.
-/// Somebody can have a `String` of their own with only numbers in it, a list of those just goes slower.
-fn is_never_numbers(ty: &Type) -> bool {
+// A custom type called String just misses the fast path for numbers.
+fn is_non_numeric(ty: &Type) -> bool {
     const NAMES: [&str; 9] = [
         "String", "str", "Vec", "Option", "Box", "HashMap", "HashSet", "BTreeMap", "BTreeSet",
     ];
@@ -1222,10 +1128,9 @@ fn is_never_numbers(ty: &Type) -> bool {
     last.is_some_and(|last| NAMES.iter().any(|name| last.ident == name))
 }
 
-/// Only when they have something deprecated in there. An allow for nothing doesn't compile with
-/// `#![forbid(deprecated)]`.
-fn is_deprecated(input: &DeriveInput) -> bool {
-    let says_it = |attribute: &Attribute| match &attribute.meta {
+// An unconditional #[allow(deprecated)] breaks crates with #![forbid(deprecated)].
+pub fn is_deprecated(input: &DeriveInput) -> bool {
+    let deprecated = |attribute: &Attribute| match &attribute.meta {
         Meta::Path(path) => path.is_ident("deprecated"),
         Meta::NameValue(value) => value.path.is_ident("deprecated"),
         Meta::List(list) => {
@@ -1234,26 +1139,15 @@ fn is_deprecated(input: &DeriveInput) -> bool {
                 || allows && list.tokens.to_string().contains("deprecated")
         }
     };
-    let in_fields = |fields: &Fields| fields.iter().flat_map(|field| &field.attrs).any(says_it);
+    let in_fields = |fields: &Fields| fields.iter().flat_map(|field| &field.attrs).any(deprecated);
 
-    input.attrs.iter().any(says_it)
+    input.attrs.iter().any(deprecated)
         || match &input.data {
             Data::Struct(data) => in_fields(&data.fields),
             Data::Enum(data) => data
                 .variants
                 .iter()
-                .any(|variant| variant.attrs.iter().any(says_it) || in_fields(&variant.fields)),
+                .any(|variant| variant.attrs.iter().any(deprecated) || in_fields(&variant.fields)),
             Data::Union(_) => false,
         }
-}
-
-fn active(shape: &Shape) -> impl Iterator<Item = &Member> {
-    shape.members.iter().filter(|field| !field.skip)
-}
-
-fn limit(field: &Member) -> TokenStream {
-    match &field.max_len {
-        Some(max) => quote!(const { #max }),
-        None => quote!(::core::primitive::usize::MAX),
-    }
 }

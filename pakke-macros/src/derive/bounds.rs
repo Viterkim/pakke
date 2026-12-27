@@ -1,5 +1,5 @@
 use super::{
-    Member, Missing, Shape,
+    Body, Member, Missing,
     convert::{Conversion, conversion, item, pieces},
 };
 use proc_macro2::{Literal, TokenStream};
@@ -7,12 +7,12 @@ use quote::{ToTokens, quote};
 use std::collections::{HashMap, HashSet};
 use syn::visit_mut::VisitMut;
 use syn::{
-    GenericArgument, GenericParam, Generics, Ident, Lifetime, Path, Token, Type, TypeGroup,
-    TypeParamBound, TypeParen, TypeReference, ext::IdentExt, parse_quote, parse_quote_spanned,
-    punctuated::Punctuated, spanned::Spanned, visit::Visit,
+    Expr, GenericArgument, GenericParam, Generics, Ident, Lifetime, Path, Token, Type, TypeGroup,
+    TypeParamBound, TypeParen, TypeReference, WherePredicate, ext::IdentExt, parse_quote,
+    parse_quote_spanned, punctuated::Punctuated, spanned::Spanned, visit::Visit,
 };
 
-// Rust rejects a T used only recursively, so a path that's T's only use must be another type.
+// rustc rejects purely recursive uses of T. In `struct Node<T>(other::Node<T>)` the Nodes must differ.
 type Module = (bool, Vec<Ident>);
 
 struct ParameterUses<'a> {
@@ -91,28 +91,17 @@ fn module(path: &Path) -> Module {
 
 struct FieldBounds<'a, 'ast> {
     name: Ident,
-    arguments: Vec<RecursiveArgument>,
     parameters: &'a HashSet<Ident>,
     unsized_parameters: HashSet<Ident>,
     foreign: HashSet<Module>,
-    different: HashSet<String>,
-    permutations: Vec<HashMap<String, Ident>>,
-    unchanged: HashSet<String>,
     bounds: Vec<&'ast Type>,
-    /// Maps and sets with a parameter behind a reference.
     keyed: Vec<&'ast Type>,
     mentions: usize,
     borrowed: usize,
     recursive: usize,
 }
 
-struct RecursiveArgument {
-    spelling: String,
-    default_uses: HashSet<String>,
-}
-
 impl<'ast> FieldBounds<'_, 'ast> {
-    /// A `T: ?Sized`, and there `&T` can be a `&str`.
     fn is_unsized(&self, ty: &Type) -> bool {
         match ty {
             Type::Path(path) => path
@@ -123,83 +112,9 @@ impl<'ast> FieldBounds<'_, 'ast> {
         }
     }
 
-    fn recursive_arguments(&mut self, supplied: &syn::AngleBracketedGenericArguments) {
-        if supplied
-            .args
-            .iter()
-            .map(|value| value.to_token_stream().to_string().replace("r#", ""))
-            .eq(self
-                .arguments
-                .iter()
-                .map(|argument| argument.spelling.as_str()))
-        {
-            return;
-        }
-
-        // Recursive calls with swapped type params need the same bounds under those names.
-        if supplied.args.len() == self.arguments.len() {
-            let mut renamed = HashMap::new();
-            let mut number = false;
-            let mut pairs = self.arguments.iter().zip(&supplied.args);
-            let simple = pairs.all(|(param, value)| match value {
-                GenericArgument::Type(Type::Path(path)) => {
-                    let ident = path.path.get_ident().map(|ident| ident.unraw());
-                    let ident = ident.filter(|ident| self.parameters.contains(ident));
-                    ident
-                        .map(|ident| renamed.insert(param.spelling.clone(), ident))
-                        .is_some()
-                }
-                GenericArgument::Lifetime(lifetime) => {
-                    lifetime.to_token_stream().to_string().replace("r#", "") == param.spelling
-                }
-                GenericArgument::Const(_) => {
-                    number = true;
-                    true
-                }
-                _ => false,
-            });
-
-            if simple {
-                self.permutations.push(renamed);
-                // An `[A; 2]` isn't the `[A; N]` we have a bound for, so it needs the ones below too.
-                if !number {
-                    return;
-                }
-            }
-        }
-
-        let mut uses = Vec::<HashSet<String>>::new();
-
-        for (position, argument) in self.arguments.iter().enumerate() {
-            let mut found = HashSet::new();
-            let unchanged = if let Some(value) = supplied.args.get(position) {
-                let tokens = value.to_token_stream();
-                let unchanged = tokens.to_string().replace("r#", "") == argument.spelling;
-
-                crate::names::collect(tokens, &mut found);
-                unchanged
-            } else {
-                for (earlier, names) in self.arguments.iter().zip(&uses) {
-                    if argument.default_uses.contains(&earlier.spelling) {
-                        found.extend(names.iter().cloned());
-                    }
-                }
-
-                false
-            };
-
-            if unchanged {
-                self.unchanged.extend(found.iter().cloned());
-            } else {
-                self.different.extend(found.iter().cloned());
-            }
-            uses.push(found);
-        }
-    }
-
     fn parts(&mut self, ty: &'ast Type) {
         match ty {
-            // A bound on what it points at is enough. Two on `&'a T` and `&'b T` and rustc can't pick one.
+            // Put the bound on T, rustc can't choose between &'a T and &'b T.
             Type::Reference(reference) if !self.is_unsized(&reference.elem) => {
                 let mentions = self.mentions;
                 match &*reference.elem {
@@ -210,7 +125,6 @@ impl<'ast> FieldBounds<'_, 'ast> {
                 self.mentions = mentions;
                 return;
             }
-            // It takes anything.
             Type::Path(path) if is_named(&path.path, "PhantomData") => return,
             _ => {}
         }
@@ -245,10 +159,6 @@ impl<'ast> Visit<'ast> for FieldBounds<'_, 'ast> {
                         || !self.foreign.contains(&module(&path.path)))))
         {
             self.recursive += 1;
-
-            if let syn::PathArguments::AngleBracketed(arguments) = &last.arguments {
-                self.recursive_arguments(arguments);
-            }
             return;
         }
 
@@ -285,53 +195,34 @@ impl<'ast> Visit<'ast> for FieldBounds<'_, 'ast> {
     }
 }
 
-/// They ask more of what's in them than that it can be sent.
 fn is_keyed(ty: &Type) -> bool {
     let Type::Path(path) = ty else { return false };
     let maps = ["BTreeMap", "BTreeSet", "HashMap", "HashSet"];
     maps.iter().any(|name| is_named(&path.path, name))
 }
 
-/// Gives each lifetime its own name. Two bounds that only have another lifetime and rustc can't pick one.
-#[derive(Default)]
-struct Loose(Vec<Lifetime>);
-impl VisitMut for Loose {
+pub enum ReplaceLifetimes<'a> {
+    Static,
+    Fresh(&'a mut Vec<Lifetime>),
+}
+impl VisitMut for ReplaceLifetimes<'_> {
     fn visit_lifetime_mut(&mut self, lifetime: &mut Lifetime) {
-        if lifetime.ident != "static" {
-            let name = format!("'__pakke_{}", self.0.len());
-            *lifetime = Lifetime::new(&name, lifetime.span());
-            self.0.push(lifetime.clone());
+        match self {
+            Self::Static => *lifetime = Lifetime::new("'static", lifetime.span()),
+            Self::Fresh(names) if lifetime.ident != "static" => {
+                let name = format!("'__pakke_{}", names.len());
+                *lifetime = Lifetime::new(&name, lifetime.span());
+                names.push(lifetime.clone());
+            }
+            Self::Fresh(_) => {}
         }
     }
 
     fn visit_type_fn_ptr_mut(&mut self, _: &mut syn::TypeFnPtr) {}
 
-    fn visit_type_trait_object_mut(&mut self, _: &mut syn::TypeTraitObject) {}
-}
-
-struct Rename<'a>(&'a HashMap<String, Ident>);
-impl Rename<'_> {
-    fn path(&self, path: &mut Path) {
-        if path.leading_colon.is_none()
-            && let Some(first) = path.segments.first_mut()
-            && let Some(ident) = self.0.get(&first.ident.unraw().to_string())
-        {
-            first.ident = ident.clone();
-        }
-    }
-}
-impl VisitMut for Rename<'_> {
-    fn visit_type_path_mut(&mut self, ty: &mut syn::TypePath) {
-        syn::visit_mut::visit_type_path_mut(self, ty);
-        if ty.qself.is_none() {
-            self.path(&mut ty.path);
-        }
-    }
-
-    fn visit_expr_path_mut(&mut self, expr: &mut syn::ExprPath) {
-        syn::visit_mut::visit_expr_path_mut(self, expr);
-        if expr.qself.is_none() {
-            self.path(&mut expr.path);
+    fn visit_type_trait_object_mut(&mut self, ty: &mut syn::TypeTraitObject) {
+        if let Self::Static = self {
+            syn::visit_mut::visit_type_trait_object_mut(self, ty);
         }
     }
 }
@@ -343,48 +234,22 @@ fn first_bound(ty: &Type, seen: &mut HashSet<String>) -> bool {
     spelling.contains(['!', '$', '{']) || seen.insert(spelling)
 }
 
-fn renamed_bounds<'a>(
-    bounds: impl Iterator<Item = &'a Type>,
-    permutations: &[HashMap<String, Ident>],
-) -> Vec<Type> {
-    renamed(bounds.cloned().collect(), permutations, |rename, ty| {
-        rename.visit_type_mut(ty)
-    })
-}
-
-fn renamed<T: ToTokens + Clone>(
-    mut pending: Vec<T>,
-    permutations: &[HashMap<String, Ident>],
-    rename: impl Fn(&mut Rename<'_>, &mut T),
-) -> Vec<T> {
-    if permutations.is_empty() {
-        return pending;
-    }
-
-    let mut variants: HashSet<String> = pending
-        .iter()
-        .map(|ty| ty.to_token_stream().to_string())
-        .collect();
-    let mut index = 0;
-    while index < pending.len() {
-        for permutation in permutations {
-            let mut ty = pending[index].clone();
-            rename(&mut Rename(permutation), &mut ty);
-            if variants.insert(ty.to_token_stream().to_string()) {
-                pending.push(ty);
-            }
-        }
-        index += 1;
-    }
-
-    pending
-}
-
 #[derive(Default)]
-struct Generic {
+struct PathNames {
     names: HashSet<String>,
 }
-impl Visit<'_> for Generic {
+impl PathNames {
+    fn of(ty: &Type) -> Self {
+        let mut paths = Self::default();
+        paths.visit_type(ty);
+        paths
+    }
+
+    fn contains(&self, name: &Ident) -> bool {
+        self.names.contains(&name.unraw().to_string())
+    }
+}
+impl Visit<'_> for PathNames {
     fn visit_path(&mut self, path: &Path) {
         if path.leading_colon.is_none()
             && let Some(first) = path.segments.first()
@@ -400,13 +265,12 @@ impl Visit<'_> for Generic {
     }
 }
 
-/// Which of the two impls the bounds are for.
 #[derive(Clone, Copy)]
-pub enum Half {
+pub enum Direction {
     Encode,
     Decode,
 }
-impl Half {
+impl Direction {
     fn is_decode(self) -> bool {
         match self {
             Self::Encode => false,
@@ -414,26 +278,17 @@ impl Half {
         }
     }
 
-    fn encode(self, pakke: &TokenStream) -> TokenStream {
+    fn trait_path(self, pakke: &TokenStream) -> TokenStream {
         match self {
             Self::Encode => quote!(#pakke::Encode),
             Self::Decode => quote!(#pakke::Pak),
         }
     }
-
-    fn max_len(self, pakke: &TokenStream) -> TokenStream {
-        match self {
-            Self::Encode => quote!(#pakke::MaxLen),
-            Self::Decode => quote!(#pakke::GetMax),
-        }
-    }
 }
 
-/// The references in a type, without the ones inside another one.
 #[derive(Default)]
 pub struct Borrows<'a> {
     pub references: Vec<&'a TypeReference>,
-    /// One that isn't `'static`.
     pub lifetime: bool,
 }
 impl<'a> Borrows<'a> {
@@ -457,7 +312,6 @@ impl<'a> Visit<'a> for Borrows<'a> {
                 self.lifetime |= inside.0;
             }
             Type::Path(path) if is_named(&path.path, "PhantomData") => {}
-            // The references in there are what it takes, it doesn't hold one.
             Type::FnPtr(_) | Type::TraitObject(_) => {}
             _ => syn::visit::visit_type(self, ty),
         }
@@ -474,8 +328,6 @@ pub fn borrowed_from(mut ty: &Type) -> &Type {
     ty
 }
 
-/// The `T` in a `&[T]`, also in a `&[&[T]]` or with an Option around it. Anywhere else it can be the `T` of a
-/// `PhantomData`, and that never gets sent.
 pub fn slice_item(ty: &Type) -> Option<&Type> {
     let ty = item(ty, "option", "Option").unwrap_or(ty);
     let Type::Reference(reference) = ty else {
@@ -494,12 +346,11 @@ impl Visit<'_> for Lifetimes {
     }
 }
 
-fn is_named(path: &Path, name: &str) -> bool {
+pub fn is_named(path: &Path, name: &str) -> bool {
     path.segments.last().is_some_and(|last| last.ident == name)
 }
 
-/// `&'a Expr` right in an `Expr`. The one who reads it has the `Expr` itself there, and that never ends.
-pub fn check_endless(ty: &Type, name: &Ident) -> syn::Result<()> {
+pub fn check_recursive_reference(ty: &Type, name: &Ident) -> syn::Result<()> {
     match ty {
         Type::Reference(reference) => {
             let to = borrowed_from(ty);
@@ -512,15 +363,15 @@ pub fn check_endless(ty: &Type, name: &Ident) -> syn::Result<()> {
                     "whoever reads this can't have the type right in itself, so put the reference in a Box and read it into a `Box` of the owned type",
                 ));
             }
-            check_endless(to, name)
+            check_recursive_reference(to, name)
         }
         Type::Tuple(tuple) => tuple
             .elems
             .iter()
-            .try_for_each(|ty| check_endless(ty, name)),
-        Type::Array(array) => check_endless(&array.elem, name),
+            .try_for_each(|ty| check_recursive_reference(ty, name)),
+        Type::Array(array) => check_recursive_reference(&array.elem, name),
         Type::Paren(TypeParen { elem, .. }) | Type::Group(TypeGroup { elem, .. }) => {
-            check_endless(elem, name)
+            check_recursive_reference(elem, name)
         }
         Type::Path(path) if is_named(&path.path, "Option") => {
             let Some(last) = path.path.segments.last() else {
@@ -533,7 +384,7 @@ pub fn check_endless(ty: &Type, name: &Ident) -> syn::Result<()> {
                 .args
                 .iter()
                 .try_for_each(|argument| match argument {
-                    syn::GenericArgument::Type(ty) => check_endless(ty, name),
+                    syn::GenericArgument::Type(ty) => check_recursive_reference(ty, name),
                     _ => Ok(()),
                 })
         }
@@ -541,32 +392,83 @@ pub fn check_endless(ty: &Type, name: &Ident) -> syn::Result<()> {
     }
 }
 
-/// So somebody who decodes it hears which field borrows. Nothing in the impl needs these.
-pub fn readable(generics: &mut Generics, shapes: &[Shape], pakke: &TokenStream) {
-    let fields = shapes.iter().flat_map(|shape| &shape.members);
+// Looking inside a Vec can give rustc a cycle on recursive types.
+fn hidden_borrow(ty: &Type) -> Option<&Type> {
+    let ty = item(ty, "option", "Option").unwrap_or(ty);
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let syn::PathArguments::AngleBracketed(arguments) = &path.path.segments.last()?.arguments
+    else {
+        return None;
+    };
+
+    let mut arguments = arguments.args.iter();
+    let only_lifetimes = arguments.all(|argument| matches!(argument, GenericArgument::Lifetime(_)));
+    (only_lifetimes && has_lifetime(ty)).then_some(ty)
+}
+
+pub fn has_lifetime(ty: &Type) -> bool {
+    let mut lifetimes = Lifetimes(false);
+    lifetimes.visit_type(ty);
+    lifetimes.0
+}
+
+pub fn holds(ty: &Type, name: &Ident) -> bool {
+    struct Holds<'n>(&'n Ident, bool);
+    impl Visit<'_> for Holds<'_> {
+        fn visit_path(&mut self, path: &Path) {
+            let local_root = |first: &syn::PathSegment| {
+                first.ident == "crate" || first.ident == "self" || first.ident == "super"
+            };
+            let local = path.leading_colon.is_none()
+                && (path.segments.len() == 1 || path.segments.first().is_some_and(local_root));
+            self.1 |= local && (is_named(path, "Self") || is_named(path, &self.0.to_string()));
+            syn::visit::visit_path(self, path);
+        }
+    }
+
+    let mut holds = Holds(name, false);
+    holds.visit_type(ty);
+    holds.1
+}
+
+// Only here so rustc points at the borrowed field when you try to decode.
+pub fn readable(
+    generics: &mut Generics,
+    name: &Ident,
+    body: &Body,
+    bounded: bool,
+    pakke: &TokenStream,
+) {
     let mut seen = HashSet::new();
 
-    for field in fields.filter(|field| !field.skip) {
-        let own = Borrows::of(&field.ty);
-        // With an `as` a `&'static Thing` only has to come out of the other type.
-        let own = match field.send_as.is_some() && !own.lifetime {
-            true => Vec::new(),
-            false => own.references,
-        };
-        for reference in Borrows::of(field.wire()).references.into_iter().chain(own) {
-            if seen.insert(reference.to_token_stream().to_string()) {
+    for field in body.active() {
+        let mut original = Vec::new();
+        if field.send_as.is_some() {
+            let borrows = Borrows::of(&field.ty);
+            if borrows.lifetime {
+                original = borrows.references;
+            }
+        }
+
+        let wire = Borrows::of(field.wire());
+        let references = wire.references.into_iter().chain(original);
+        let hidden = hidden_borrow(field.wire()).filter(|ty| !bounded && !holds(ty, name));
+
+        let references = references.map(ToTokens::to_token_stream);
+        for ty in references.chain(hidden.map(ToTokens::to_token_stream)) {
+            if seen.insert(ty.to_string()) {
                 let index = Literal::usize_unsuffixed(seen.len());
                 let predicates = &mut generics.make_where_clause().predicates;
-                predicates.push(
-                    parse_quote!(for<'__pakke> #reference: #pakke::Readable<'__pakke, #index>),
-                );
+                predicates
+                    .push(parse_quote!(for<'__pakke> #ty: #pakke::Readable<'__pakke, #index>));
             }
         }
     }
 }
 
-/// What has to get wiped in a list. From a `Vec<T>` nobody hears that it's the `T` that can't.
-fn wiped<'a>(ty: &'a Type, found: &mut Vec<&'a Type>) {
+pub fn wiped<'a>(ty: &'a Type, found: &mut Vec<&'a Type>) {
     let lists = [("vec", "Vec"), ("option", "Option"), ("boxed", "Box")];
     let mut lists = lists.iter();
     match ty {
@@ -582,7 +484,7 @@ fn wiped<'a>(ty: &'a Type, found: &mut Vec<&'a Type>) {
     }
 }
 
-fn unsized_parameters(generics: &Generics) -> HashSet<Ident> {
+pub fn unsized_parameters(generics: &Generics) -> HashSet<Ident> {
     let maybe = |bounds: &Punctuated<TypeParamBound, Token![+]>| {
         bounds.iter().any(|bound| match bound {
             TypeParamBound::Trait(bound) => bound.maybe.is_some(),
@@ -597,7 +499,7 @@ fn unsized_parameters(generics: &Generics) -> HashSet<Ident> {
         .iter()
         .flat_map(|clause| &clause.predicates)
     {
-        if let syn::WherePredicate::Type(predicate) = predicate
+        if let WherePredicate::Type(predicate) = predicate
             && maybe(&predicate.bounds)
             && let Type::Path(path) = &predicate.bounded_ty
             && let Some(ident) = path.path.get_ident()
@@ -608,13 +510,19 @@ fn unsized_parameters(generics: &Generics) -> HashSet<Ident> {
     found
 }
 
-/// The parameters that don't show in any of the bytes, like the `T` of an `Id<T>` that only has it in a
-/// `PhantomData<T>`, or the scale in a `Fixed<2>`. A `T::Key` says what the key is and not whose, so that
-/// doesn't count.
-pub fn unseen<'a>(generics: &'a Generics, shapes: &[Shape]) -> Vec<&'a GenericParam> {
+// T::Key doesn't identify T, two types can have the same key.
+pub fn unseen<'a, 'l>(
+    generics: &'a Generics,
+    body: &Body,
+    limits: impl Iterator<Item = &'l Expr>,
+) -> Vec<&'a GenericParam> {
+    if generics.params.is_empty() {
+        return Vec::new();
+    }
+
     let mut seen = Seen::default();
-    for field in shapes.iter().flat_map(|shape| &shape.members) {
-        // One that keeps a `cache: T` for itself is the same type with any of them.
+    limits.for_each(|max| seen.visit_expr(max));
+    for field in body.fields() {
         seen.visit_type(field.wire());
         if let Some(max) = &field.max_len {
             seen.visit_expr(max);
@@ -648,30 +556,79 @@ impl Visit<'_> for Seen {
     }
 }
 
-/// If there's a type or const parameter in it.
 pub fn is_generic(ty: &Type, generics: &Generics) -> bool {
-    let mut uses = Generic::default();
-    uses.visit_type(ty);
+    let paths = PathNames::of(ty);
 
     let types = generics.type_params().map(|param| &param.ident);
     let consts = generics.const_params().map(|param| &param.ident);
-    uses.names.contains("Self")
-        || types
-            .chain(consts)
-            .any(|name| uses.names.contains(&name.unraw().to_string()))
+    paths.names.contains("Self") || types.chain(consts).any(|name| paths.contains(name))
+}
+
+fn has_type(ty: &Type, generics: &Generics) -> bool {
+    let paths = PathNames::of(ty);
+
+    let mut types = generics.type_params().map(|param| &param.ident);
+    if paths.names.contains("Self") {
+        return types.next().is_some();
+    }
+    types.any(|name| paths.contains(name))
+}
+
+fn converts(
+    ty: &Type,
+    wire: &Type,
+    generics: &Generics,
+    direction: Direction,
+    pakke: &TokenStream,
+) -> WherePredicate {
+    let text = if is_generic(wire, generics) || has_lifetime(wire) {
+        quote!(false)
+    } else {
+        quote!({
+            #[allow(unused_imports)]
+            use #pakke::convert::Cloned as _;
+            #pakke::convert::SendAs::<'static, (), #wire>::TEXT
+        })
+    };
+    let read = direction
+        .is_decode()
+        .then(|| quote!(+ #pakke::convert::FromWire<#wire, #text, ()>));
+    parse_quote!(#ty: #pakke::convert::ToWire<#wire, #text> #read)
+}
+
+pub fn add_whole_bounds(
+    generics: &mut Generics,
+    ty: &Type,
+    wire: &Type,
+    limited: bool,
+    direction: Direction,
+    pakke: &TokenStream,
+) {
+    if generics.type_params().next().is_none() {
+        return;
+    }
+
+    let mut bounds = vec![converts(ty, wire, generics, direction, pakke)];
+    if has_type(wire, generics) {
+        let bound = direction.trait_path(pakke);
+        bounds.push(parse_quote!(#wire: #bound));
+        if limited {
+            bounds.push(parse_quote!(#wire: #pakke::MaxLen));
+        }
+    }
+    generics.make_where_clause().predicates.extend(bounds);
 }
 
 pub fn add_bounds(
     generics: &mut Generics,
     name: &Ident,
-    shapes: &[Shape],
+    body: &Body,
     hidden: bool,
-    half: Half,
+    direction: Direction,
     pakke: &TokenStream,
 ) {
-    let fields = || shapes.iter().flat_map(|shape| &shape.members);
-    let is_secret = |field: &Member| field.secret || hidden && !field.skip;
-    let plain = fields().all(|field| !field.skip && !is_secret(field));
+    let is_secret = |field: &Member| field.secret() || hidden && !field.skip;
+    let plain = body.fields().all(|field| !field.skip && !is_secret(field));
     if generics.params.is_empty() && plain {
         return;
     }
@@ -685,56 +642,18 @@ pub fn add_bounds(
         only_in: Default::default(),
         foreign: HashSet::new(),
     };
-    for field in fields() {
+    for field in body.fields() {
         uses.visit_type(&field.ty);
     }
     let mut foreign = uses.foreign;
     foreign.extend(uses.only_in.into_values().flatten());
     parameters.extend(generics.const_params().map(|p| p.ident.unraw()));
 
-    let arguments = generics
-        .params
-        .iter()
-        .map(|parameter| {
-            let (spelling, default) = match parameter {
-                syn::GenericParam::Type(p) => (
-                    p.ident.unraw().to_string(),
-                    p.default
-                        .as_ref()
-                        .map(|(_, default)| default.to_token_stream()),
-                ),
-                syn::GenericParam::Lifetime(p) => (
-                    p.lifetime.to_token_stream().to_string().replace("r#", ""),
-                    None,
-                ),
-                syn::GenericParam::Const(p) => (
-                    p.ident.unraw().to_string(),
-                    p.default
-                        .as_ref()
-                        .map(|(_, default)| default.to_token_stream()),
-                ),
-            };
-            let mut default_uses = HashSet::new();
-
-            if let Some(default) = default {
-                crate::names::collect(default, &mut default_uses);
-            }
-
-            RecursiveArgument {
-                spelling,
-                default_uses,
-            }
-        })
-        .collect();
     let mut walk = FieldBounds {
         name,
-        arguments,
         parameters: &parameters,
         unsized_parameters: unsized_parameters(generics),
         foreign,
-        different: HashSet::new(),
-        permutations: Vec::new(),
-        unchanged: HashSet::new(),
         bounds: Vec::new(),
         keyed: Vec::new(),
         mentions: 0,
@@ -742,12 +661,11 @@ pub fn add_bounds(
         recursive: 0,
     };
     let mut limited = Vec::new();
-    for field in fields().filter(|field| !field.skip) {
+    for field in body.active() {
         let wire = field.wire();
         walk.parts(wire);
 
-        if !field.secret
-            && field.max_len.is_some()
+        if field.max_len.is_some()
             && let Some(&last) = walk.bounds.last()
             && std::ptr::eq(last, borrowed_from(wire))
         {
@@ -755,34 +673,30 @@ pub fn add_bounds(
         }
     }
 
-    let encode = half.encode(pakke);
-
-    let defaulted = |field: &&Member| match field.missing {
-        Some(Missing::Default) => true,
-        Some(Missing::Value(_)) | None => field.skip,
-    };
-    let skipped = fields().filter(defaulted).filter(|_| half.is_decode());
-    let skipped = skipped.map(|field| &field.ty);
-    let mut defaults = HashSet::new();
-    for ty in renamed_bounds(skipped, &walk.permutations)
-        .iter()
-        .filter(|ty| first_bound(ty, &mut defaults))
-    {
-        generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#ty: ::core::default::Default));
+    if direction.is_decode() {
+        let defaulted = body.fields().filter(|field| match field.missing {
+            Some(Missing::Default) => true,
+            Some(Missing::FromStruct | Missing::Value(_)) => false,
+            None => field.skip || field.reset,
+        });
+        let mut defaults = HashSet::new();
+        let types = defaulted.map(|field| &field.ty);
+        for ty in types.filter(|ty| first_bound(ty, &mut defaults)) {
+            generics
+                .make_where_clause()
+                .predicates
+                .push(parse_quote!(#ty: ::core::default::Default));
+        }
     }
 
-    // The derive checks the ones without a type parameter itself.
     let mut secrets = Vec::new();
-    for field in fields().filter(|field| is_secret(field) && !Borrows::of(&field.ty).any()) {
+    let marked = body.fields().filter(|field| is_secret(field));
+    for field in marked.filter(|field| !Borrows::of(&field.ty).any()) {
         secrets.push(&field.ty);
         wiped(&field.ty, &mut secrets);
     }
     secrets.dedup_by(|ty, before| std::ptr::eq(*ty, *before));
     secrets.retain(|ty| is_generic(ty, generics));
-    let secrets = renamed_bounds(secrets.into_iter(), &walk.permutations);
 
     let mut secret_seen = HashSet::new();
     for ty in secrets
@@ -792,36 +706,40 @@ pub fn add_bounds(
         generics
             .make_where_clause()
             .predicates
-            .push(parse_quote_spanned!(ty.span()=> #ty: __PakkeWipe));
+            .push(parse_quote_spanned!(ty.span()=> #ty: #pakke::Wipe));
     }
 
     if parameters.is_empty() {
         return;
     }
 
-    // Without these nobody sees that a `[T; 2]` can be read and wiped piece by piece.
-    let mut parts = Vec::new();
-    let in_pieces = fields().filter(|field| half.is_decode() && is_secret(field));
-    for field in in_pieces.filter(|field| pieces(&field.ty, pakke).is_some()) {
-        wiped(&field.ty, &mut parts);
-    }
-    parts.retain(|ty| {
-        let mut names = HashSet::new();
-        crate::names::collect(ty.to_token_stream(), &mut names);
-        is_generic(ty, generics) && !names.contains(&walk.name.to_string())
-    });
-    let mut parts_seen = HashSet::new();
-    for ty in renamed_bounds(parts.into_iter(), &walk.permutations)
-        .iter()
-        .filter(|ty| first_bound(ty, &mut parts_seen))
-    {
-        generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#ty: #pakke::Pak));
+    // Without T: Pak, failing on the second T in [T; 2] leaves the first unwiped.
+    if direction.is_decode() {
+        let mut parts = Vec::new();
+        for field in body.fields().filter(|field| is_secret(field)) {
+            if pieces(&field.ty, pakke).is_some() {
+                wiped(&field.ty, &mut parts);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for ty in parts {
+            if !is_generic(ty, generics) {
+                continue;
+            }
+
+            let mut names = HashSet::new();
+            crate::names::collect(ty.to_token_stream(), &mut names);
+            if !names.contains(&walk.name.to_string()) && first_bound(ty, &mut seen) {
+                generics
+                    .make_where_clause()
+                    .predicates
+                    .push(parse_quote!(#ty: #pakke::Pak));
+            }
+        }
     }
 
-    for field in fields().filter(|field| field.send_as.is_some()) {
+    for field in body.fields().filter(|field| field.send_as.is_some()) {
         let mut ty = &field.ty;
         let mut wire = field.wire();
         while let Conversion::Option(inner, target) | Conversion::Vec(inner, target) =
@@ -831,88 +749,42 @@ pub fn add_bounds(
             wire = target;
         }
 
-        let generic_wire = is_generic(wire, generics);
-        if generic_wire || is_generic(ty, generics) {
-            let mut lifetimes = Lifetimes(false);
-            lifetimes.visit_type(wire);
-
-            let text = if generic_wire || lifetimes.0 {
-                quote!(false)
-            } else {
-                quote!({
-                    #[allow(unused_imports)]
-                    use #pakke::convert::Cloned as _;
-                    #pakke::convert::SendAs::<'static, (), #wire>::TEXT
-                })
-            };
-            let read = half
-                .is_decode()
-                .then(|| quote!(+ #pakke::convert::FromWire<#wire, #text, ()>));
-            let bound: syn::WherePredicate = parse_quote!(
-                #ty: #pakke::convert::ToWire<#wire, #text> #read
-            );
-            let bounds = renamed(vec![bound], &walk.permutations, |rename, bound| {
-                rename.visit_where_predicate_mut(bound);
-            });
-            generics.make_where_clause().predicates.extend(bounds);
+        if has_type(wire, generics) || has_type(ty, generics) {
+            let bound = converts(ty, wire, generics, direction, pakke);
+            generics.make_where_clause().predicates.push(bound);
         }
     }
 
-    let max_len = half.max_len(pakke);
     let mut limited_seen = HashSet::new();
-    for ty in renamed_bounds(limited.into_iter(), &walk.permutations)
-        .iter()
+    for ty in limited
+        .into_iter()
         .filter(|ty| first_bound(ty, &mut limited_seen))
     {
         generics
             .make_where_clause()
             .predicates
-            .push(parse_quote!(#ty: #max_len));
+            .push(parse_quote!(#ty: #pakke::MaxLen));
     }
 
-    let whole = renamed_bounds(walk.bounds.iter().copied(), &walk.permutations);
-    let whole = whole.into_iter().map(|ty| (ty, None));
-    let keyed = renamed_bounds(walk.keyed.iter().copied(), &walk.permutations);
-    let keyed = keyed.into_iter().map(|mut ty| {
-        let mut loose = Loose::default();
-        loose.visit_type_mut(&mut ty);
-        let lifetimes = loose.0;
+    let whole = walk.bounds.into_iter().map(|ty| (ty.clone(), None));
+    let keyed = walk.keyed.into_iter().map(|ty| {
+        let mut ty = ty.clone();
+        let mut lifetimes = Vec::new();
+        // rustc can't choose between maps that differ only in lifetimes.
+        ReplaceLifetimes::Fresh(&mut lifetimes).visit_type_mut(&mut ty);
         (ty, Some(quote!(for<#(#lifetimes),*>)))
     });
 
+    let bound = direction.trait_path(pakke);
     let mut seen = HashSet::new();
-    let mut serialized = HashSet::new();
     for (ty, lifetimes) in whole.chain(keyed) {
         if !first_bound(&ty, &mut seen) {
             continue;
         }
 
-        if !walk.unchanged.is_empty() {
-            let mut used = HashSet::new();
-            crate::names::collect(ty.to_token_stream(), &mut used);
-            if !used.is_disjoint(&walk.different) {
-                serialized.extend(used);
-            }
-        }
-
         generics
             .make_where_clause()
             .predicates
-            .push(parse_quote!(#lifetimes #ty: #encode));
-    }
-    walk.different
-        .extend(walk.unchanged.intersection(&serialized).cloned());
-
-    let different: Vec<_> = generics
-        .type_params()
-        .map(|parameter| &parameter.ident)
-        .filter(|ident| walk.different.contains(&ident.unraw().to_string()))
-        .cloned()
-        .collect();
-    for parameter in different {
-        generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#parameter: #encode));
+            .push(parse_quote!(#lifetimes #ty: #bound));
     }
 }

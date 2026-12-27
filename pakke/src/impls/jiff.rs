@@ -11,25 +11,21 @@ fields!("jiff::Timestamp", Timestamp, |value| {
 fields!("jiff::SignedDuration", SignedDuration, |value| {
     seconds: i64 = &value.as_secs(),
     nanos: i32 = &value.subsec_nanos(),
-} => signed_duration(seconds, nanos));
-
-fn signed_duration(seconds: i64, nanos: i32) -> Result<SignedDuration, PakError> {
+} => {
     if nanos.unsigned_abs() >= 1_000_000_000 {
-        return Err(PakError::invalid(
+        Err(PakError::invalid(
             "nanoseconds must be less than a second",
             Some(nanos.unsigned_abs().into()),
-        ));
-    }
-
-    if seconds < 0 && nanos > 0 || seconds > 0 && nanos < 0 {
-        return Err(PakError::invalid(
+        ))
+    } else if (seconds < 0 && nanos > 0) || (seconds > 0 && nanos < 0) {
+        Err(PakError::invalid(
             "seconds and nanoseconds have opposite signs",
             None,
-        ));
+        ))
+    } else {
+        Ok(Self::new(seconds, nanos))
     }
-
-    Ok(SignedDuration::new(seconds, nanos))
-}
+});
 
 fields!("jiff::Date", Date, |value| {
     year: i16 = &value.year(),

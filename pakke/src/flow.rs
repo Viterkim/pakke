@@ -1,22 +1,67 @@
 use super::{
-    Encode, Guard, Kind, Lane, Pak, PakError, Reader, Slots, Writer, table::write, types::Budget,
+    Encode, Guard, Kind, Lane, MaxLen, Pak, PakError, Reader, Slots, Writer, allowed, table::write,
+    types::Budget,
 };
 use alloc::vec::Vec;
+use core::{marker::PhantomData, mem};
 
-/// Where a type puts what's in it, a [`Writer`] or a row in a table.
+// In `Option<Vec<String>>`, `max_len` counts strings and expires even on `None`.
+#[cfg_attr(fast, inline(always))]
+pub fn put_max<T: MaxLen, S: Sink>(
+    sink: &mut S,
+    max: usize,
+    put: impl FnOnce(&mut S) -> Result<(), PakError>,
+) -> Result<(), PakError> {
+    struct Restore<'s, S: Sink>(&'s mut S, usize);
+    impl<S: Sink> Drop for Restore<'_, S> {
+        fn drop(&mut self) {
+            *self.0.max() = self.1;
+        }
+    }
+
+    let outer = *sink.max();
+    *sink.max() = outer.min(max);
+    put(Restore(sink, outer).0)
+}
+
+#[cfg_attr(fast, inline(always))]
+pub fn get_max<'a, T: MaxLen, S: Source<'a>, R>(
+    source: &mut S,
+    max: usize,
+    get: impl FnOnce(&mut S) -> Result<R, Failed>,
+) -> Result<R, Failed> {
+    struct Restore<'s, 'a, S: Source<'a>>(&'s mut S, usize, PhantomData<&'a ()>);
+    impl<'a, S: Source<'a>> Drop for Restore<'_, 'a, S> {
+        fn drop(&mut self) {
+            *self.0.max() = self.1;
+        }
+    }
+
+    let outer = *source.max();
+    *source.max() = outer.min(max);
+    get(Restore(source, outer, PhantomData).0)
+}
+
 pub trait Sink: Sized {
-    /// Where we were before going into a variant.
     type Outer;
 
-    /// Where a handwritten type or a secret writes.
-    fn stream(&mut self) -> Result<&mut Writer, PakError>;
+    fn max(&mut self) -> &mut usize;
+
+    #[cfg_attr(fast, inline(always))]
+    fn check_max(&mut self, count: usize, unit: &'static str) -> Result<(), PakError> {
+        let max = mem::replace(self.max(), usize::MAX);
+        allowed(count, max, unit)
+    }
+
+    fn sized(
+        &mut self,
+        put: impl FnOnce(&mut Writer) -> Result<(), PakError>,
+    ) -> Result<(), PakError>;
 
     fn is_secret(&self) -> bool;
 
-    /// Counts memory the reader is going to need.
     fn charge(&mut self, bytes: usize);
 
-    /// Runs somebody else's code, which can call [`encode`](super::encode()) on its own.
     fn foreign<R>(&mut self, run: impl FnOnce() -> R) -> R;
 
     fn number<N: Number>(&mut self, value: N);
@@ -29,7 +74,6 @@ pub trait Sink: Sized {
 
     fn leave(&mut self, outer: Self::Outer);
 
-    /// A variant with one thing in it.
     #[cfg_attr(fast, inline(always))]
     fn variant<const VARIANTS: usize, const GROUPS: usize>(
         &mut self,
@@ -52,7 +96,6 @@ pub trait Sink: Sized {
 
     fn text(&mut self, text: &str) -> Result<(), PakError>;
 
-    /// `item` is the memory each one needs on the other end.
     fn list<T: Encode>(&mut self, values: &[T], item: usize) -> Result<(), PakError>;
 
     fn entries<E: Entry>(
@@ -71,15 +114,21 @@ pub trait Sink: Sized {
     fn bytes<const N: usize>(&mut self, bytes: &[u8; N]) -> Result<(), PakError>;
 }
 
-/// Why it failed is in the budget. A `Result` puts its error on top of the value, so with a
-/// pointer in there all the small fields of a row go through memory to get out of its way.
+// Keep the error in `Budget` so small fields still fit in registers on success.
 pub struct Failed;
 
-/// The same way back, a [`Reader`] or a row in a table.
 pub trait Source<'a>: Sized {
     type Outer;
 
     fn budget(&self) -> &'a Budget;
+
+    fn max(&mut self) -> &mut usize;
+
+    #[cfg_attr(fast, inline(always))]
+    fn check_max(&mut self, count: usize, unit: &'static str) -> Result<(), Failed> {
+        let max = mem::replace(self.max(), usize::MAX);
+        self.check(self.budget().within(count, max, unit))
+    }
 
     #[cfg_attr(fast, inline(always))]
     fn check<T>(&self, result: Result<T, PakError>) -> Result<T, Failed> {
@@ -90,14 +139,12 @@ pub trait Source<'a>: Sized {
         self.budget().fail(error)
     }
 
-    /// Says which field it was.
     fn blame(&self, ty: &'static str, field: &'static str) -> Failed {
         self.budget().blame(ty, field)
     }
 
-    fn stream(&mut self) -> Result<&mut Reader<'a>, Failed>;
+    fn sized(&mut self) -> Result<Reader<'a>, Failed>;
 
-    /// `None` in a table.
     fn plain(&mut self) -> Option<&mut Reader<'a>> {
         None
     }
@@ -106,7 +153,6 @@ pub trait Source<'a>: Sized {
 
     fn charge(&mut self, bytes: usize) -> Result<(), Failed>;
 
-    /// Runs somebody else's code, which can call [`decode`](super::decode()) on its own.
     fn foreign<R>(&mut self, run: impl FnOnce() -> R) -> R;
 
     fn number<N: Number>(&mut self) -> Result<N, Failed>;
@@ -128,30 +174,19 @@ pub trait Source<'a>: Sized {
         Ok(value)
     }
 
-    fn text(&mut self, max: usize) -> Result<&'a str, Failed>;
+    fn text(&mut self) -> Result<&'a str, Failed>;
 
     #[cfg_attr(fast, inline(always))]
-    fn list<T: Pak>(
-        &mut self,
-        max: usize,
-        item: usize,
-        wipe: fn(&mut Vec<T>, bool),
-    ) -> Result<Vec<T>, Failed> {
+    fn list<T: Pak>(&mut self, item: usize, wipe: fn(&mut Vec<T>, bool)) -> Result<Vec<T>, Failed> {
         let mut values = Vec::new();
         let mut guard = Guard::new(&mut values, wipe, self.is_secret());
-        self.fill(&mut *guard, max, item)?;
+        self.fill(&mut *guard, item)?;
 
         guard.disarm();
         Ok(values)
     }
 
-    /// Says how many there were, two of them can end up as one in a map.
-    fn fill<T: Pak>(
-        &mut self,
-        into: &mut impl Fill<T>,
-        max: usize,
-        item: usize,
-    ) -> Result<usize, Failed>;
+    fn fill<T: Pak>(&mut self, into: &mut impl Fill<T>, item: usize) -> Result<usize, Failed>;
 
     fn boxed<T: Pak>(&mut self) -> Result<T, Failed>;
 
@@ -162,22 +197,18 @@ pub trait Source<'a>: Sized {
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Failed>;
 }
 
-/// What a list or a map puts its items in while they're read.
 pub trait Fill<T> {
-    /// Eight bools share a byte in a short list. In a set each of them has its own.
     const LIST: bool = false;
 
     fn reserve(&mut self, count: usize) -> Result<(), PakError>;
 
     fn add(&mut self, value: T) -> Result<(), PakError>;
 
-    fn add_all(&mut self, values: impl ExactSizeIterator<Item = T>) -> Result<(), PakError> {
-        let mut values = values;
+    fn add_all(&mut self, mut values: impl ExactSizeIterator<Item = T>) -> Result<(), PakError> {
         values.try_for_each(|value| self.add(value))
     }
 }
 
-/// One item of a list, or the key and value of a map.
 pub trait Entry {
     type Row: Encode;
 
@@ -199,12 +230,10 @@ impl<T: Encode> Entry for &T {
     }
 }
 
-/// Something that takes one column.
 pub trait Number: Pak + Copy {
     type Lane: Lane;
 
     const KIND: Kind;
-    /// In a list with nothing else in it.
     const LIST: Kind = Self::KIND;
     const ZERO: Self;
 
@@ -212,33 +241,27 @@ pub trait Number: Pak + Copy {
 
     fn of_lane(lane: Self::Lane) -> Option<Self>;
 
-    /// What's wrong with a lane that isn't one of these.
     #[cold]
     fn refuse(lane: Self::Lane) -> PakError {
         Self::KIND.refuse(lane.wide())
     }
 
-    /// The same memory, when it already looks like the column.
     fn lanes(_: &[Self]) -> Option<&[Self::Lane]> {
         None
     }
 
-    /// The same the other way, when every lane is one of these.
     fn lanes_mut(_: &mut [Self]) -> Option<&mut [Self::Lane]> {
         None
     }
 
-    /// From a column with nothing packed.
     fn of_bytes(_: &[u8]) -> Option<Vec<Self>> {
         None
     }
 
-    /// The same for rows of them, that's one long list with another type.
     fn of_rows<const N: usize, const M: usize>(_: &[u8]) -> Option<Vec<[[Self; N]; M]>> {
         None
     }
 
-    /// From a column with one bit each.
     fn of_bits(_: &[u8]) -> Option<Vec<Self>> {
         None
     }

@@ -1,6 +1,6 @@
-use super::{Encode, Failed, GetMax, Pak, Parts, Source};
+use super::{Encode, Failed, Pak, Parts, Source};
 #[cfg(feature = "zeroize")]
-use super::{PakError, Piece, Reader, Secret, Writer, slot};
+use super::{Piece, Secret, SentBytes, slot};
 #[cfg(feature = "zeroize")]
 use alloc::vec::Vec;
 use core::{
@@ -9,7 +9,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 #[cfg(feature = "zeroize")]
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub struct Guard<'a, T> {
     value: &'a mut T,
@@ -45,8 +45,7 @@ impl<T: Wipe> Guard<'_, T> {
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         if cfg!(feature = "zeroize") {
-            // Zeroize leaves the bytes that a small enum variant doesn't use, and `wipe` empties the list
-            // before a handwritten type in it sees its own zeroize. So it takes both, in this order.
+            // `wipe` empties lists. Run `Zeroize` first, then `wipe` for spare bytes in enum variants.
             #[cfg(feature = "zeroize")]
             if let Some(zeroize) = self.zeroize {
                 zeroize(self.value);
@@ -75,10 +74,7 @@ pub trait Fallback: Sized {
 }
 impl<T> Fallback for Guard<'_, T> {}
 
-/// Reads one field. There can be a reference somewhere in its type that the derive didn't see, and then
-/// it only has to be an error for somebody who decodes it.
-///
-/// `P` is what it's made of, see [`pieces`](crate::pieces).
+// Method lookup delays the error for a hidden reference until you try to decode.
 pub struct Field<T, P = ()>(PhantomData<(T, P)>);
 impl<T, P> Field<T, P> {
     pub const NEW: Self = Self(PhantomData);
@@ -91,7 +87,6 @@ impl<T: Pak, P> Field<T, P> {
         T::get_from(source)
     }
 
-    /// The same without a method to look up.
     #[cfg_attr(fast, inline(always))]
     pub fn pakke_get<'a, S: Source<'a>>(source: &mut S) -> Result<T, Failed> {
         T::get_from(source)
@@ -101,27 +96,12 @@ impl<T: Pak, P> Field<T, P> {
         parts.part::<T>();
     }
 }
-impl<T: GetMax, P> Field<T, P> {
-    #[cfg_attr(fast, inline(always))]
-    pub fn pakke_read_max<'a, S: Source<'a>>(
-        &self,
-        source: &mut S,
-        max: usize,
-    ) -> Result<T, Failed> {
-        T::get_max(source, max)
-    }
-}
 
-/// One that's a secret itself can do without a `Zeroize`, [`FieldSecret`] takes the others.
 #[cfg(feature = "zeroize")]
 impl<T: Pak, P> Field<T, P> {
-    pub fn pakke_read_secret<'a, S: Source<'a>>(
-        &self,
-        source: &mut S,
-        max: usize,
-    ) -> Result<T, Failed> {
-        const { check_wiped(true, T::SECRET) };
-        Secret::<Own<T>>::get_max(source, max).map(|own| own.0)
+    pub fn pakke_read_secret<'a, S: Source<'a>>(&self, source: &mut S) -> Result<T, Failed> {
+        const { check_wiped(true, T::SECRET || has_marks::<T>()) };
+        Secret::<T>::get(source)
     }
 
     pub fn pakke_part_secret(&self, parts: &mut impl Parts) {
@@ -131,19 +111,14 @@ impl<T: Pak, P> Field<T, P> {
 
 #[cfg(feature = "zeroize")]
 pub trait FieldSecret<T> {
-    fn pakke_read_secret<'a, S: Source<'a>>(&self, source: &mut S, max: usize)
-    -> Result<T, Failed>;
+    fn pakke_read_secret<'a, S: Source<'a>>(&self, source: &mut S) -> Result<T, Failed>;
 
     fn pakke_part_secret(&self, parts: &mut impl Parts);
 }
 #[cfg(feature = "zeroize")]
 impl<T: Pak + Wipe, P> FieldSecret<T> for &Field<T, P> {
-    fn pakke_read_secret<'a, S: Source<'a>>(
-        &self,
-        source: &mut S,
-        max: usize,
-    ) -> Result<T, Failed> {
-        Secret::<T>::get_max(source, max)
+    fn pakke_read_secret<'a, S: Source<'a>>(&self, source: &mut S) -> Result<T, Failed> {
+        Secret::<T>::get_wiped(source)
     }
 
     fn pakke_part_secret(&self, parts: &mut impl Parts) {
@@ -151,38 +126,30 @@ impl<T: Pak + Wipe, P> FieldSecret<T> for &Field<T, P> {
     }
 }
 
-/// [`Secret`] asks for a `Zeroize`, and the `wipe` of a secret type already does all of it.
-#[cfg(feature = "zeroize")]
-struct Own<T>(T);
-#[cfg(feature = "zeroize")]
-impl<T> Zeroize for Own<T> {
-    fn zeroize(&mut self) {}
-}
-#[cfg(feature = "zeroize")]
-impl<T: Encode> Encode for Own<T> {
-    fn wipe(&mut self, secret: bool) {
-        self.0.wipe(secret);
-    }
-
-    fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
-        self.0.encode_data(writer)
-    }
-}
-#[cfg(feature = "zeroize")]
-impl<T: Pak> Pak for Own<T> {
-    fn get_open<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
-        T::get_open(source).map(Self)
-    }
-
-    fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
-        T::decode_data(reader).map(Self)
-    }
-}
-
-/// From a `&[T]` nobody hears that it's the `T` that can't be sent.
+// Without this rustc points at `&[T]` instead of the `T` missing `Encode`.
 pub const fn check_sent<T: Encode>() {}
 
-/// What [`Field`] does with a type that isn't [`Pak`].
+#[track_caller]
+pub const fn check_field(read: bool, msg: &'static str) {
+    if !read {
+        panic!("{}", msg);
+    }
+}
+
+pub const fn check_read<T: ReadIf<BORROWS>, const BORROWS: bool>() {}
+
+#[diagnostic::on_unimplemented(
+    message = "pakke can't read `{Self}`",
+    label = "so nobody can read what this is in either",
+    note = "put `#[derive(Pak)]` on it when it's your own type",
+    note = "when it's handwritten it needs an `impl Pak` next to its `impl Encode`",
+    note = "when it only works with some numbers in the `<>`, say which with `#[pak(bound = \"{Self}: Pak\")]`",
+    note = "when nobody ever reads the type around it, an empty `#[pak(bound = \"\")]` leaves this check out"
+)]
+pub trait ReadIf<const BORROWS: bool> {}
+impl<T> ReadIf<true> for T {}
+impl<T: Pak> ReadIf<false> for T {}
+
 pub trait SentOnly<T>: Sized {
     const READ: bool = false;
 
@@ -194,17 +161,14 @@ pub trait SentOnly<T>: Sized {
         Err(Self::ERROR)
     }
 
-    fn pakke_read_max<'a, S: Source<'a>>(&self, _: &mut S, _: usize) -> Result<T, Failed> {
-        Err(Self::ERROR)
-    }
-
     fn pakke_get<'a, S: Source<'a>>(_: &mut S) -> Result<T, Failed> {
         Err(Self::ERROR)
     }
 
     fn pakke_part(_: &mut impl Parts) {}
 
-    fn pakke_read_secret<'a, S: Source<'a>>(&self, _: &mut S, _: usize) -> Result<T, Failed> {
+    #[cfg(feature = "zeroize")]
+    fn pakke_read_secret<'a, S: Source<'a>>(&self, _: &mut S) -> Result<T, Failed> {
         Err(Self::ERROR)
     }
 
@@ -212,69 +176,37 @@ pub trait SentOnly<T>: Sized {
 }
 impl<T, P> SentOnly<T> for Field<T, P> {}
 
-/// Only when all of the pieces have a `Zeroize`. A row in a table goes the other way, those are never in a secret.
 #[cfg(feature = "zeroize")]
 pub trait FieldPieces<T> {
     fn pakke_read<'a, S: Source<'a>>(&self, source: &mut S) -> Result<T, Failed>;
 
-    fn pakke_read_max<'a, S: Source<'a>>(&self, source: &mut S, max: usize) -> Result<T, Failed>
-    where
-        T: GetMax;
-
-    fn pakke_read_secret<'a, S: Source<'a>>(&self, source: &mut S, max: usize)
-    -> Result<T, Failed>;
+    fn pakke_read_secret<'a, S: Source<'a>>(&self, source: &mut S) -> Result<T, Failed>;
 }
 #[cfg(feature = "zeroize")]
 impl<T: Pak + Wipe, P: Piece<Value = T>> FieldPieces<T> for &&Field<T, P> {
     fn pakke_read<'a, S: Source<'a>>(&self, source: &mut S) -> Result<T, Failed> {
         match source.plain() {
-            Some(reader) if reader.is_secret() => P::get(reader, usize::MAX),
+            Some(reader) if reader.is_secret() => P::get(reader),
             Some(_) | None => T::get_from(source),
         }
     }
 
-    fn pakke_read_max<'a, S: Source<'a>>(&self, source: &mut S, max: usize) -> Result<T, Failed>
-    where
-        T: GetMax,
-    {
-        match source.plain() {
-            Some(reader) if reader.is_secret() => P::get(reader, max),
-            Some(_) | None => T::get_max(source, max),
-        }
-    }
-
-    fn pakke_read_secret<'a, S: Source<'a>>(
-        &self,
-        source: &mut S,
-        max: usize,
-    ) -> Result<T, Failed> {
-        Secret::<T>::get_pieces::<P, S>(source, max)
+    fn pakke_read_secret<'a, S: Source<'a>>(&self, source: &mut S) -> Result<T, Failed> {
+        Secret::<T>::get_pieces::<P, S>(source)
     }
 }
 
-/// `wipe` doesn't know about a handwritten type that has its own `Zeroize`.
+// `Encode::wipe` alone misses handwritten `Zeroize` impls.
 #[cfg(feature = "zeroize")]
 pub trait FieldList<T> {
-    fn pakke_read<'a, S: Source<'a>>(&self, source: &mut S) -> Result<Vec<T>, Failed> {
-        self.pakke_read_max(source, usize::MAX)
-    }
-
-    fn pakke_read_max<'a, S: Source<'a>>(
-        &self,
-        source: &mut S,
-        max: usize,
-    ) -> Result<Vec<T>, Failed>;
+    fn pakke_read<'a, S: Source<'a>>(&self, source: &mut S) -> Result<Vec<T>, Failed>;
 }
 #[cfg(feature = "zeroize")]
 impl<T: Pak> FieldList<T> for &Field<Vec<T>>
 where
     Vec<T>: Wipe,
 {
-    fn pakke_read_max<'a, S: Source<'a>>(
-        &self,
-        source: &mut S,
-        max: usize,
-    ) -> Result<Vec<T>, Failed> {
+    fn pakke_read<'a, S: Source<'a>>(&self, source: &mut S) -> Result<Vec<T>, Failed> {
         let wipe = if source.is_secret() {
             |values: &mut Vec<T>, _| {
                 values.zero();
@@ -283,17 +215,14 @@ where
         } else {
             Encode::wipe
         };
-        source.list(max, const { slot::<T>() }, wipe)
+        source.list(const { slot::<T>() }, wipe)
     }
 }
 
-/// Only there to say what's wrong when somebody decodes a type with a reference in it. The lifetime
-/// keeps rustc from checking it before that, and with a number of its own `&'a str` isn't mixed up with
-/// the `&'b str` next to it.
+// The lifetime delays the check until decode. `FIELD` distinguishes adjacent `&'a str` and `&'b str` fields.
 pub trait Readable<'x, const FIELD: usize> {}
 impl<T: Pak, const FIELD: usize> Readable<'_, FIELD> for T {}
 
-/// Stands in for a skipped field, one without a `Default` has nothing.
 pub struct Blank<T>(PhantomData<T>);
 impl<T: Default> Blank<T> {
     pub fn make() -> Option<T> {
@@ -307,7 +236,6 @@ pub trait NoBlank<T> {
 }
 impl<T> NoBlank<T> for Blank<T> {}
 
-/// Whether we can wipe a field of a type that's a secret.
 #[cfg(feature = "zeroize")]
 pub struct Wiped<T>(PhantomData<T>);
 #[cfg(feature = "zeroize")]
@@ -323,7 +251,6 @@ impl<T: Encode> NotZeroize for Wiped<T> {
     const WIPED: bool = T::SECRET || T::BORROWS;
 }
 
-/// What only gets sent is never ours to wipe.
 #[cfg(feature = "zeroize")]
 #[track_caller]
 pub const fn check_wiped(read: bool, wiped: bool) {
@@ -333,7 +260,11 @@ pub const fn check_wiped(read: bool, wiped: bool) {
     );
 }
 
-/// If a type has `#[pak(secret)]` on it. `as` turns it into another one, and that one doesn't.
+#[cfg(feature = "zeroize")]
+pub const fn has_marks<T: Encode>() -> bool {
+    !T::SECRET && !T::SHOWS && <T::Bytes as SentBytes>::SECRET
+}
+
 #[cfg(feature = "zeroize")]
 pub struct Hides<T: ?Sized>(PhantomData<T>);
 #[cfg(feature = "zeroize")]
@@ -349,14 +280,34 @@ impl<T: ?Sized> Open for Hides<T> {}
 
 #[cfg(feature = "zeroize")]
 #[track_caller]
-pub const fn check_open(hides: bool) {
+pub const fn check_open(hides: bool, msg: &'static str) {
+    if hides {
+        panic!("{}", msg);
+    }
+}
+
+#[cfg(feature = "zeroize")]
+pub struct Dropped<T>(PhantomData<T>);
+#[cfg(feature = "zeroize")]
+impl<T: ZeroizeOnDrop> Dropped<T> {
+    pub const WIPES: bool = true;
+}
+#[cfg(feature = "zeroize")]
+pub trait KeepsBytes {
+    const WIPES: bool = false;
+}
+#[cfg(feature = "zeroize")]
+impl<T> KeepsBytes for Dropped<T> {}
+
+#[cfg(feature = "zeroize")]
+#[track_caller]
+pub const fn check_secret_declared(wipes: bool) {
     assert!(
-        !hides,
-        "this type is a secret and `as` would send it in the open, leave the `as` out because it has its own `Pak`"
+        !wipes,
+        "this type wipes itself, so there's a secret in it that errors and `explain` would print. Put `#[pak(secret)]` on this type or on a field in it, or a `Zeroizing` around that field. With an `as` on the type send it as a `Zeroizing`"
     );
 }
 
-/// `Zeroize`, but the error says why we want it.
 #[cfg(feature = "zeroize")]
 #[diagnostic::on_unimplemented(
     message = "pakke has to wipe everything in a secret and it can't wipe `{Self}`",

@@ -1,111 +1,93 @@
 use super::{
-    Defaults, PakChanges,
+    Defaults,
     columns::Cols,
-    plan::{Case, Cases, Fields, Hook, Limit, List, Plan, Skip, Step},
+    plan::{Bits, Case, Cases, Fields, Hook, Limit, List, Plan, Step},
     shape::{Node, Number, Part, What},
 };
 use crate::{
-    Kind, MAX_DEPTH, PakError, PakReason, Reader, Writer,
+    Kind, MAX_DEPTH, PakChange, PakError, PakReason, Reader, Writer,
+    encode::Buffer,
     table::{ARRAY_BYTES, CHUNK},
     types::Budget,
 };
 use alloc::{collections::BTreeSet, format, vec, vec::Vec};
 use core::{mem, ops::Range, slice};
 
-/// A level of a message can be a list with an enum with a struct with an Option in it, and here each
-/// of those is a call.
+// A list of enums containing structs with optional fields still counts as a single level.
 pub const CALLS: usize = 6;
 const MAX_CALLS: usize = CALLS * MAX_DEPTH;
 
-/// Decode pays for the size of a value and here every step of the way costs 1, so it's a lot more
-/// for the same message. This many of ours are one of theirs.
-const CHEAPER: usize = 4;
+const CHARGE_DIVISOR: usize = 4;
 
-/// The shape only says what a row takes at the least, so that counts for more.
 const ROW: usize = 2;
-const LEAST: usize = 8;
+const MIN_ROW_SIZE: usize = 8;
 
-/// The program has to make one, and that can be a lot of work for a few bytes.
+const NAME: usize = 32;
+
 const DEFAULT: usize = 32;
 
-/// A few KB can be a million rows, and what's new in each of them isn't something those bytes paid
-/// for. So that can take this much on top.
+// A tiny file can need a million copies of a new field's default.
 pub const NEW_MEMORY: usize = 256 << 20;
 
-/// Moving the fields of something small is cheaper than remembering where they go.
+// Smallest `MIN_ROWS` outside arrays.
+const PACKS: usize = 16;
+
 const SMALL: usize = 256;
 
-/// Goes through the old bytes and writes the ones the type has now, always without tables.
 pub struct Convert<'p, 'a> {
-    /// The old type.
     pub nodes: &'p [Node<'p>],
     pub plan: &'p Plan,
     pub budget: &'a Budget,
     pub writer: Writer,
-    /// Where decode would be with the same message.
     pub depth: usize,
-    /// Our own depth, the stack has to survive this many.
     pub calls: usize,
-    /// What the open tables charged.
     pub tables: usize,
-    /// What isn't charged yet.
     pub owed: usize,
-    /// What the new parts took from [`NEW_MEMORY`].
     pub added: usize,
+    pub packs: bool,
     pub moves: Vec<Move>,
-    /// The changes that really happened, as flags and in the order they came by.
     pub seen: Vec<bool>,
-    pub happened: Vec<usize>,
-    /// How many defaults around us can take over.
-    pub defaults: usize,
-    /// One of them has to. We still go through the rest of the old value, what comes after it needs that,
-    /// but nobody gets to see what we make of it.
-    pub stuck: bool,
-    /// Where the keys of a map are that has to look if they're different.
+    pub change_ids: Vec<usize>,
+    pub resets: usize,
+    // After a reset we still have to read past the old value.
+    pub needs_reset: bool,
+    pub check_fields: bool,
     pub keys: Vec<Range<usize>>,
 }
 
 impl Drop for Convert<'_, '_> {
     fn drop(&mut self) {
-        // An error or somebody's panic, and the tables are gone either way. Whoever tries again pays for the time.
         self.budget.refund(self.tables / 2);
     }
 }
 
-/// The same message for the type it is now.
-pub struct Done {
+pub struct ConvertedRow {
     pub writer: Writer,
-    pub changes: PakChanges,
-    /// How much more memory it takes than the old one.
+    pub changes: Vec<PakChange>,
+    pub packs: bool,
     pub added: usize,
 }
 
-/// Where we were before something that has a default.
-struct Before {
+struct Checkpoint {
     bytes: usize,
     moves: usize,
-    happened: usize,
+    change_count: usize,
     keys: usize,
-    stuck: bool,
+    needs_reset: bool,
 }
 
-/// A struct that's still in the old order. When something big is in a lot of them, moving it for each
-/// one takes forever.
 pub struct Move {
     bytes: Range<usize>,
-    /// The first of the moves inside it, they come right before this one.
+    // Nested moves immediately precede the outer move, starting here.
     inside: usize,
-    /// Its fields in the order they have now.
     places: Vec<Range<usize>>,
 }
 
-/// Where the next value is, in the message or in the next row of its columns.
 pub enum At<'c, 'a> {
     Message(&'c mut Reader<'a>),
     Row(&'c mut Cols<'a>),
 }
 
-/// The same for all the fields of a struct or a variant.
 enum Within<'c, 'a> {
     Message(&'c mut Reader<'a>),
     Row(&'c mut [Cols<'a>]),
@@ -119,7 +101,6 @@ impl<'a> Within<'_, 'a> {
     }
 }
 
-/// Says which half of a map it was, the way decode does.
 #[cold]
 pub fn in_map(items: &[usize], index: usize, error: PakError) -> PakError {
     match (items.len(), index) {
@@ -134,34 +115,63 @@ pub fn misplaced() -> PakError {
     PakError::invalid("the shape doesn't match its columns", None)
 }
 
+fn put_moved(
+    old: &[u8],
+    all: &[Move],
+    bytes: Range<usize>,
+    moves: Range<usize>,
+    into: &mut Buffer,
+) {
+    let mut pending = vec![(bytes, moves)];
+    while let Some((bytes, moves)) = pending.pop() {
+        let Some(last) = moves.clone().next_back() else {
+            into.extend_from_slice(&old[bytes]);
+            continue;
+        };
+        let outer = &all[last];
+        pending.push((outer.bytes.end..bytes.end, last..last));
+
+        let inside = &all[outer.inside..last];
+        for place in outer.places.iter().rev() {
+            let from = inside.partition_point(|inner| inner.bytes.end <= place.start);
+            let to = inside.partition_point(|inner| inner.bytes.end <= place.end);
+            pending.push((
+                place.clone(),
+                outer.inside + from..outer.inside + to.max(from),
+            ));
+        }
+        pending.push((bytes.start..outer.bytes.start, moves.start..outer.inside));
+    }
+}
+
 impl<'a> Convert<'_, 'a> {
-    /// Whoever goes through a lot of something pays for all of it first. A few bytes can say
-    /// there's a billion, and even just adding up their lengths takes seconds.
+    // Charge first, a few bytes can ask for a billion empty rows.
     #[inline]
     pub fn charge(&mut self, count: usize) -> Result<(), PakError> {
         self.owed = self.owed.saturating_add(count);
         if self.owed < 1024 {
             return Ok(());
         }
-        self.pay()
+        self.flush_charge()
     }
 
     #[inline(never)]
-    pub fn pay(&mut self) -> Result<(), PakError> {
-        self.budget.charge(self.owed / CHEAPER)?;
+    pub fn flush_charge(&mut self) -> Result<(), PakError> {
+        self.budget.charge(self.owed / CHARGE_DIVISOR)?;
         self.owed = 0;
         Ok(())
     }
 
-    /// The same for what's in a list, a map or a Box.
     pub fn charge_rows(&mut self, holder: usize, rows: usize) -> Result<(), PakError> {
         let size = self.size(self.nodes[holder].parts());
-        self.charge(rows.saturating_mul(size.max(LEAST)).saturating_mul(ROW))
+        self.charge(
+            rows.saturating_mul(size.max(MIN_ROW_SIZE))
+                .saturating_mul(ROW),
+        )
     }
 
-    /// And for the rows that are this variant, on top of what every row pays.
     pub fn charge_variant(&mut self, parts: &[Part<'_>], rows: usize) -> Result<(), PakError> {
-        let size = self.size(parts).saturating_sub(LEAST);
+        let size = self.size(parts).saturating_sub(MIN_ROW_SIZE);
         self.charge(rows.saturating_mul(size).saturating_mul(ROW))
     }
 
@@ -176,7 +186,6 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    /// `levels` for the ones decode counts too.
     pub fn enter(&mut self, levels: usize) -> Result<(), PakError> {
         self.calls += 1;
         self.depth += levels;
@@ -191,7 +200,7 @@ impl<'a> Convert<'_, 'a> {
         self.depth -= levels;
     }
 
-    // This one calls itself for everything in the message, so whatever needs room is a function of its own.
+    // Keep large locals out of this recursive function or deep messages overflow the stack.
     #[inline(never)]
     pub fn value(&mut self, step: usize, at: At<'_, 'a>) -> Result<(), PakError> {
         let plan = self.plan;
@@ -206,61 +215,121 @@ impl<'a> Convert<'_, 'a> {
             &Step::Text { limit, .. } => self.text(limit, at),
             &Step::Bytes(count) => self.octets(count, at),
             &Step::Boxed { old, item, grows } => {
-                self.adds(grows.unwrap_or(0));
+                self.add_memory(grows.unwrap_or(0));
                 self.boxed(old, item, at)
             }
             &Step::Array {
                 count,
                 item,
                 bits,
-                joins,
                 list,
             } => {
                 if let Some(each) = list {
-                    self.adds(each.saturating_mul(count));
+                    self.check_packing(item, count);
+                    self.add_memory(each.saturating_mul(count));
                     self.writer.unsigned((count as u64).saturating_mul(2));
                 }
                 let begin = self.writer.bytes.len();
                 self.array(count, item, bits, at)?;
-                match joins {
-                    true => self.join_bits(begin),
-                    false => Ok(()),
+                match bits {
+                    Bits::Join => self.join_bits(begin),
+                    Bits::Plain | Bits::Packed | Bits::Split => Ok(()),
                 }
             }
-            Step::List(list) => match list.less {
-                Some(less) => self.keyed_list(list, less, at),
+            Step::List(list) => match list.collision {
+                Some(collision) => self.keyed_list(list, collision, at),
                 None => self.list(list, at),
             },
-            &Step::Secret { keep } => self.secret(keep, at),
-            &Step::Handwritten(skip) => self.handwritten(skip, at),
+            &Step::Secret { keep, .. } | &Step::Handwritten { keep } => self.sized(keep, at),
             &Step::Wrapped { item, some, grows } => self.wrapped(item, some, grows, at),
+            &Step::Hidden(item) => self.hidden(item, at),
             Step::Nothing => Ok(()),
-            &Step::Problem { why, skip } => self.problem(why, skip, at),
+            &Step::Problem { index, skip } => match skip {
+                Some(skip) => {
+                    self.needs_reset = true;
+                    self.value(skip, at)
+                }
+                None => Err(PakError::type_changed(plan.problems[index].text())),
+            },
             Step::Never => Err(misplaced()),
+        }
+    }
+
+    // Moves inside a secret have to finish before we write its length.
+    #[inline(never)]
+    fn hidden(&mut self, item: usize, at: At<'_, 'a>) -> Result<(), PakError> {
+        #[cfg(feature = "zeroize")]
+        self.writer.mark_secret();
+        let begin = self.writer.bytes.len();
+        let moves = self.moves.len();
+        self.enter(0)?;
+        self.value(item, at)?;
+        self.leave(0);
+
+        let mut inside = Buffer::default();
+        #[cfg(feature = "zeroize")]
+        inside.mark_secret();
+        let (all, waiting) = (begin..self.writer.bytes.len(), moves..self.moves.len());
+        self.charge(all.len())?;
+        put_moved(&self.writer.bytes, &self.moves, all, waiting, &mut inside);
+
+        self.moves.truncate(moves);
+        self.writer.bytes.truncate(begin);
+        self.writer.slice(&inside);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn try_field(&mut self, hook: &Hook, at: (usize, usize), before: &Checkpoint) {
+        let (begin, moves) = (before.bytes, before.moves);
+        let mut moved = Buffer::default();
+        let bytes = match self.moves.len() == moves {
+            true => &self.writer.bytes[begin..],
+            false => {
+                #[cfg(feature = "zeroize")]
+                if self.writer.bytes.is_secret() {
+                    moved.mark_secret();
+                }
+                let (all, waiting) = (begin..self.writer.bytes.len(), moves..self.moves.len());
+                put_moved(&self.writer.bytes, &self.moves, all, waiting, &mut moved);
+                &moved
+            }
+        };
+        let remaining = self.budget.remaining.get();
+        let mut reader = Reader {
+            rest: bytes,
+            total: bytes.len(),
+            budget: self.budget,
+            depth: self.depth,
+            secret: self.budget.in_secret(),
+            max_len: usize::MAX,
+        };
+        let tried = (hook.try_field)(at, &mut reader);
+
+        let used = remaining - self.budget.remaining.get();
+        self.budget.remaining.set(remaining - used / 16);
+        // The final decode reports any other error.
+        if let Err(error) = tried {
+            self.needs_reset = error.is_rejection();
         }
     }
 
     #[inline(never)]
     fn cases(&mut self, cases: &Cases, at: At<'_, 'a>) -> Result<(), PakError> {
-        let before = cases.default.as_ref().map(|_| self.before());
+        let begin = self.writer.bytes.len();
         let (case, from) = self.variant(&cases.all, at)?;
         self.fields(&case.fields, from)?;
 
-        if let Some(before) = before
-            && self.takes_over(before)
-        {
-            return self.enum_default(cases, case);
-        }
-        Ok(())
+        let (Some(change), Some(hook)) = (case.change, &cases.default) else {
+            return Ok(());
+        };
+        self.writer.bytes.truncate(begin);
+        self.record_change(change);
+        self.put_defaults(hook, None, &mut [])
     }
 
     #[inline(never)]
     fn fields(&mut self, fields: &Fields, mut from: Within<'_, 'a>) -> Result<(), PakError> {
-        for &(place, problem) in &fields.missing {
-            self.gets_stuck(problem)
-                .map_err(|error| fields.blame(place, error))?;
-        }
-
         self.enter(0)?;
         self.charge(1 + fields.old.len())?;
         let start = self.writer.bytes.len();
@@ -268,29 +337,41 @@ impl<'a> Convert<'_, 'a> {
         let added = self.added;
         let mut places = Vec::new();
         if !fields.same {
-            let count = fields.old.len() + fields.new.len() + fields.missing.len();
+            let count = fields.old.len() + fields.new.len();
             places.resize(count, 0..0);
         }
 
         for (index, field) in fields.old.iter().enumerate() {
             let begin = self.writer.bytes.len();
-            let default = field.place.zip(field.change);
-            let before = default.map(|_| self.before());
-            let done = match from.part(index) {
+            let reset = match (field.place, field.change, &fields.hook) {
+                (Some(place), Some(change), Some(hook)) => {
+                    Some((place, change, hook, self.checkpoint()))
+                }
+                _ => None,
+            };
+
+            let result = match from.part(index) {
                 Ok(at) => self.value(field.step, at),
                 Err(error) => Err(error),
             };
-            if let Err(error) = done {
+            if let Err(error) = result {
                 return Err(fields.blame(field.place, error));
             }
 
-            if let (Some((place, change)), Some(before)) = (default, before)
-                && self.takes_over(before)
-            {
-                self.field_default(fields, place, change)?;
+            if let Some((place, change, hook, before)) = reset {
+                if self.check_fields && !self.needs_reset {
+                    self.try_field(hook, (fields.tag, place), &before);
+                }
+                if self.rollback_if_needed(before) {
+                    self.record_change(change);
+                    self.put_defaults(hook, Some(fields), &mut [(place, 0..0)])?;
+                }
+            }
+
+            if fields.same {
+                continue;
             }
             match field.place {
-                _ if fields.same => {}
                 Some(place) => places[place] = begin..self.writer.bytes.len(),
                 None => {
                     let is_none = field.is_option && self.writer.bytes[begin..] == [0];
@@ -298,7 +379,7 @@ impl<'a> Convert<'_, 'a> {
                     if let Some(change) = field.change
                         && !is_none
                     {
-                        self.happens(change);
+                        self.record_change(change);
                     }
                 }
             }
@@ -321,7 +402,7 @@ impl<'a> Convert<'_, 'a> {
     ) -> Result<(), PakError> {
         self.enter(0)?;
         self.charge(1)?;
-        self.adds(grows);
+        self.add_memory(grows);
         if some {
             self.writer.length(1);
         }
@@ -330,148 +411,99 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    /// The type has no place for this one. It still gets read when a default takes over, only its
-    /// bytes say where the next one starts.
-    #[inline(never)]
-    fn problem(&mut self, why: usize, skip: Option<usize>, at: At<'_, 'a>) -> Result<(), PakError> {
-        self.gets_stuck(why)?;
-        match skip {
-            Some(skip) => self.value(skip, at),
-            None => Ok(()),
-        }
-    }
-
-    fn gets_stuck(&mut self, why: usize) -> Result<(), PakError> {
-        let problem = &self.plan.problems[why];
-        if self.defaults == 0 || problem.hopeless {
-            return Err(problem.here());
-        }
-
-        self.stuck = true;
-        Ok(())
-    }
-
-    /// Without a default decode says what's too long.
-    fn limited(&mut self, limit: Option<Limit>, count: usize) {
+    // Without a surrounding `reset`, decode rejects the value.
+    fn check_limit(&mut self, limit: Option<Limit>, count: usize) {
         if let Some(limit) = limit
             && count > limit.max
-            && !self.plan.problems[limit.why].hopeless
         {
-            self.stuck |= self.defaults > 0;
+            self.needs_reset |= self.resets > 0;
         }
     }
 
-    fn before(&mut self) -> Before {
-        self.defaults += 1;
-        Before {
+    fn checkpoint(&mut self) -> Checkpoint {
+        self.resets += 1;
+        Checkpoint {
             bytes: self.writer.bytes.len(),
             moves: self.moves.len(),
-            happened: self.happened.len(),
+            change_count: self.change_ids.len(),
             keys: self.keys.len(),
-            stuck: mem::replace(&mut self.stuck, false),
+            needs_reset: mem::replace(&mut self.needs_reset, false),
         }
     }
 
-    /// If the default has to, then everything is back to how it was before the old value.
-    fn takes_over(&mut self, before: Before) -> bool {
-        self.defaults -= 1;
-        if !mem::replace(&mut self.stuck, before.stuck) {
+    fn rollback_if_needed(&mut self, before: Checkpoint) -> bool {
+        self.resets -= 1;
+        if !mem::replace(&mut self.needs_reset, before.needs_reset) {
             return false;
         }
 
         self.writer.bytes.truncate(before.bytes);
         self.moves.truncate(before.moves);
         self.keys.truncate(before.keys);
-        // What the defaults in there took stays, or a few bytes could make this do it over and over.
-        for change in self.happened.drain(before.happened..) {
+        // Refunding `added` would let repeated resets bypass the memory limit for defaults.
+        for change in self.change_ids.drain(before.change_count..) {
             self.seen[change] = false;
         }
         true
     }
 
-    fn happens(&mut self, change: usize) {
+    fn record_change(&mut self, change: usize) {
         if self.seen.is_empty() {
             self.seen.resize(self.plan.changes.len(), false);
         }
         if !mem::replace(&mut self.seen[change], true) {
-            self.happened.push(change);
+            self.change_ids.push(change);
         }
     }
 
     #[inline(never)]
-    fn field_default(
-        &mut self,
-        fields: &Fields,
-        place: usize,
-        change: usize,
-    ) -> Result<(), PakError> {
-        self.happens(change);
-        self.happens(change + 1);
-        self.put_defaults(fields, &mut [(place, 0..0)])
-    }
-
-    #[inline(never)]
-    fn enum_default(&mut self, cases: &Cases, case: &Case) -> Result<(), PakError> {
-        if let Some(change) = case.change {
-            self.happens(change);
-        }
-        let Some((hook, change)) = cases.default else {
-            return Ok(());
-        };
-
-        self.happens(change);
-        match self.ask_defaults(hook, Defaults::WHOLE.0, &mut [])? {
-            Ok(()) => Ok(()),
-            Err((_, error)) => Err(error),
-        }
-    }
-
     fn put_defaults(
         &mut self,
-        fields: &Fields,
+        hook: &Hook,
+        fields: Option<&Fields>,
         new: &mut [(usize, Range<usize>)],
     ) -> Result<(), PakError> {
-        let Some(hook) = fields.hook else {
+        if self.needs_reset {
             return Ok(());
-        };
-        match self.ask_defaults(hook, fields.tag, new)? {
-            Ok(()) => Ok(()),
-            Err((field, error)) => Err(fields.blame(field, error)),
-        }
-    }
-
-    /// The error inside is from the default itself, with the field it was for.
-    fn ask_defaults(
-        &mut self,
-        hook: Hook,
-        variant: usize,
-        new: &mut [(usize, Range<usize>)],
-    ) -> Result<Result<(), (Option<usize>, PakError)>, PakError> {
-        if self.stuck {
-            return Ok(Ok(()));
         }
 
         let begin = self.writer.bytes.len();
         self.writer.depth = self.depth;
         let mut defaults = Defaults {
             writer: &mut self.writer,
-            variant,
+            variant: fields.map_or(Defaults::WHOLE.0, |fields| fields.tag),
             fields: new,
             failed: None,
         };
         if let Err(error) = (hook.defaults)(&mut defaults) {
-            return Ok(Err((defaults.failed, error)));
+            return Err(match fields {
+                Some(fields) => fields.blame(defaults.failed, error),
+                None => error,
+            });
         }
 
         let written = self.writer.bytes.len() - begin;
         let memory = usize::try_from(mem::take(&mut self.writer.memory)).unwrap_or(usize::MAX);
-        let over = self.adds(memory.saturating_add(DEFAULT + written));
-        self.charge(over)?;
-        Ok(Ok(()))
+        let over = self.add_memory(memory.saturating_add(DEFAULT + written));
+        self.charge(over)
     }
 
-    /// The part that doesn't fit in there comes back.
-    fn adds(&mut self, memory: usize) -> usize {
+    fn check_packing(&mut self, mut item: usize, count: usize) {
+        while let Step::Boxed { item: inside, .. }
+        | Step::Wrapped {
+            item: inside,
+            some: false,
+            ..
+        } = self.plan.steps[item]
+        {
+            item = inside;
+        }
+
+        let is_array = matches!(self.plan.steps[item], Step::Array { list: None, .. });
+        self.packs |= count >= PACKS || is_array && count > 0;
+    }
+
+    fn add_memory(&mut self, memory: usize) -> usize {
         let paid = memory.min(NEW_MEMORY - self.added);
         self.added += paid;
         memory - paid
@@ -499,17 +531,25 @@ impl<'a> Convert<'_, 'a> {
     }
 
     #[inline(never)]
-    fn secret(&mut self, keep: bool, at: At<'_, 'a>) -> Result<(), PakError> {
-        at.stream(|reader| {
-            let bytes = reader.slice()?;
-            // Also when it's gone, `again` can keep a copy of the message and has to know if it wipes that.
-            #[cfg(feature = "zeroize")]
-            self.writer.mark_secret();
-            if keep {
-                self.writer.slice(bytes);
+    fn sized(&mut self, keep: bool, at: At<'_, 'a>) -> Result<(), PakError> {
+        let bytes = match at {
+            At::Message(reader) => reader.slice()?,
+            At::Row(Cols::Stream(lengths, bytes)) => {
+                let length = lengths.next()? as usize;
+                let (value, rest) = bytes.split_at_checked(length).ok_or_else(misplaced)?;
+                *bytes = rest;
+                value
             }
-            Ok(())
-        })
+            At::Row(_) => return Err(misplaced()),
+        };
+
+        // Skipping a secret still leaves it in the input.
+        #[cfg(feature = "zeroize")]
+        self.writer.mark_secret();
+        if keep {
+            self.writer.slice(bytes);
+        }
+        Ok(())
     }
 
     #[inline(never)]
@@ -518,42 +558,21 @@ impl<'a> Convert<'_, 'a> {
             At::Message(reader) => reader.slice()?,
             At::Row(Cols::Text(lengths, text)) => {
                 let length = lengths.next()? as usize;
-                let Some((mine, later)) = text.split_at_checked(length) else {
+                let Some((value, rest)) = text.split_at_checked(length) else {
                     return Err(PakError::invalid(
                         "a text this long ends in the middle of a letter",
                         Some(length as u64),
                     ));
                 };
-                *text = later;
-                mine.as_bytes()
+                *text = rest;
+                value.as_bytes()
             }
             At::Row(_) => return Err(misplaced()),
         };
 
-        self.limited(limit, text.len());
+        self.check_limit(limit, text.len());
         self.writer.slice(text);
         Ok(())
-    }
-
-    #[inline(never)]
-    fn handwritten(&mut self, skip: Skip, at: At<'_, 'a>) -> Result<(), PakError> {
-        at.stream(|reader| {
-            // Both of us together shouldn't need more stack than one of us can.
-            reader.depth = self.depth.max(self.calls / CALLS);
-            let all = reader.rest;
-            let (skipped, secrets) = self.budget.watch(|| skip(reader));
-            skipped?;
-
-            #[cfg(feature = "zeroize")]
-            if !secrets.is_empty() {
-                self.writer.mark_secret();
-            }
-            #[cfg(not(feature = "zeroize"))]
-            let _ = secrets;
-            let used = all.len() - reader.rest.len();
-            self.writer.bytes.extend_from_slice(&all[..used]);
-            Ok(())
-        })
     }
 
     #[inline(never)]
@@ -566,8 +585,8 @@ impl<'a> Convert<'_, 'a> {
             At::Message(reader) => (reader.unsigned()?, Within::Message(reader)),
             At::Row(Cols::Enum(tags, variants)) => {
                 let tag = tags.next()?;
-                let mine = variants.binary_search_by_key(&tag, |&(tag, _)| tag);
-                let cols = match mine {
+                let index = variants.binary_search_by_key(&tag, |&(tag, _)| tag);
+                let cols = match index {
                     Ok(index) => variants[index].1.as_mut_slice(),
                     Err(_) => &mut [],
                 };
@@ -580,15 +599,17 @@ impl<'a> Convert<'_, 'a> {
         let Some(case) = cases.get(index) else {
             return Err(Kind::tag(cases.len()).refuse(tag));
         };
-        if let Some(problem) = case.gone {
-            self.gets_stuck(problem)?;
+        if let Some(problem) = case.problem {
+            if self.resets == 0 {
+                return Err(PakError::type_changed(self.plan.problems[problem].text()));
+            }
+            self.needs_reset = true;
         }
 
         self.writer.length(case.fields.tag);
         Ok((case, from))
     }
 
-    /// The old fields are all there, so now they get the new ones and the order the type has now.
     #[inline(never)]
     fn reorder(
         &mut self,
@@ -601,13 +622,15 @@ impl<'a> Convert<'_, 'a> {
         if !fields.new.is_empty() {
             let new = fields.new.iter();
             let mut new: Vec<_> = new.map(|&(field, _)| (field, 0..0)).collect();
-            self.put_defaults(fields, &mut new)?;
+            if let Some(hook) = &fields.hook {
+                self.put_defaults(hook, Some(fields), &mut new)?;
+            }
 
             for (field, bytes) in new {
                 places[field] = bytes;
             }
             for &(_, change) in &fields.new {
-                self.happens(change);
+                self.record_change(change);
             }
         }
 
@@ -624,12 +647,11 @@ impl<'a> Convert<'_, 'a> {
 
         if end - start > SMALL || self.moves.len() > moves {
             let memory = size_of::<Move>() + size_of_val(places.as_slice());
-            // It can be this big because of a default in there, and then the message didn't pay for it.
-            let left = match self.added == added {
+            let remaining = match self.added == added {
                 true => memory,
-                false => self.adds(memory),
+                false => self.add_memory(memory),
             };
-            self.budget.charge(left)?;
+            self.budget.charge(remaining)?;
             self.moves.push(Move {
                 bytes: start..end,
                 inside: moves,
@@ -649,68 +671,37 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    /// Everything that's written, with the big structs in their new order too.
-    pub fn finish(mut self) -> Result<Done, PakError> {
-        let mut changes = PakChanges::default();
-        // What's in the Ok and in the Err of a Result has the same path.
-        let mut said = BTreeSet::new();
-        self.happened.sort_unstable();
-        for change in mem::take(&mut self.happened) {
+    pub fn finish(mut self) -> Result<ConvertedRow, PakError> {
+        let mut changes: Vec<PakChange> = Vec::new();
+        // `Ok` and `Err` share a path and can report the same change.
+        let mut reported = BTreeSet::new();
+        self.change_ids.sort_unstable();
+        for change in mem::take(&mut self.change_ids) {
             let change = &self.plan.changes[change];
-            if !said.insert((change.is_new, change.path.as_str())) {
-                continue;
+            if reported.insert((change.kind, &change.path)) {
+                self.charge(size_of::<PakChange>() + change.path.steps.len() * NAME)?;
+                changes.push(change.clone());
             }
-            self.charge(change.path.len())?;
-            let paths = match change.is_new {
-                true => &mut changes.new,
-                false => &mut changes.gone,
-            };
-            paths.push(change.path.clone());
         }
-        self.pay()?;
+        self.flush_charge()?;
 
         let mut writer = mem::replace(&mut self.writer, Writer::inside(0));
-        let added = self.added;
-        if self.moves.is_empty() {
-            return Ok(Done {
-                writer,
-                changes,
-                added,
-            });
-        }
-
-        let old = mem::take(&mut writer.bytes);
-        #[cfg(feature = "zeroize")]
-        if old.is_secret() {
-            writer.mark_secret();
-        }
-        writer.bytes.reserve(old.len());
-
-        // The bytes that still have to go, with the moves in them. The next ones are last.
-        let mut left = vec![(0..old.len(), 0..self.moves.len())];
-        while let Some((bytes, moves)) = left.pop() {
-            let Some(last) = moves.clone().next_back() else {
-                writer.bytes.extend_from_slice(&old[bytes]);
-                continue;
-            };
-            let outer = &self.moves[last];
-            left.push((outer.bytes.end..bytes.end, last..last));
-
-            let inside = &self.moves[outer.inside..last];
-            for place in outer.places.iter().rev() {
-                let from = inside.partition_point(|inner| inner.bytes.end <= place.start);
-                let to = inside.partition_point(|inner| inner.bytes.end <= place.end);
-                left.push((
-                    place.clone(),
-                    outer.inside + from..outer.inside + to.max(from),
-                ));
+        if !self.moves.is_empty() {
+            let old = mem::take(&mut writer.bytes);
+            #[cfg(feature = "zeroize")]
+            if old.is_secret() {
+                writer.mark_secret();
             }
-            left.push((bytes.start..outer.bytes.start, moves.start..outer.inside));
+            writer.bytes.reserve(old.len());
+
+            let (all, moves) = (0..old.len(), 0..self.moves.len());
+            put_moved(&old, &self.moves, all, moves, &mut writer.bytes);
         }
-        Ok(Done {
+        Ok(ConvertedRow {
             writer,
             changes,
-            added,
+            packs: self.packs,
+            added: self.added,
         })
     }
 
@@ -722,7 +713,7 @@ impl<'a> Convert<'_, 'a> {
                 self.charge_rows(old, 1)?;
                 self.value(item, At::Message(reader))?;
             }
-            At::Row(Cols::Rows(cols)) => self.rows(&[item], false, 1, false, cols)?,
+            At::Row(Cols::Rows(cols)) => self.rows(&[item], Bits::Plain, 1, false, cols)?,
             At::Row(_) => return Err(misplaced()),
         }
         self.leave(1);
@@ -734,19 +725,20 @@ impl<'a> Convert<'_, 'a> {
         &mut self,
         count: usize,
         item: usize,
-        bits: bool,
+        bits: Bits,
         at: At<'_, 'a>,
     ) -> Result<(), PakError> {
         self.enter(0)?;
         match at {
             At::Message(reader) => self.items(&[item], bits, count, false, reader),
-            // One column for the whole list, so the ones of this array are next.
             At::Row(cols @ Cols::Number(_)) => {
                 self.rows(&[item], bits, count, false, slice::from_mut(cols))
             }
             At::Row(Cols::Rows(cols)) => self.rows(&[item], bits, count, false, cols),
             At::Row(cols @ Cols::Bytes(_)) => self.byte_array(count, item, cols),
-            At::Row(Cols::Parts(cols)) if bits && self.is_number(item) => {
+            At::Row(Cols::Parts(cols))
+                if bits == Bits::Packed && matches!(self.plan.steps[item], Step::Number(..)) =>
+            {
                 let mut cols = cols.iter_mut();
                 self.bits(count, || match cols.next() {
                     Some(Cols::Number(lanes)) => lanes.next(),
@@ -782,13 +774,17 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    /// With a field less two keys can be the same, and one of them would quietly take the place of
-    /// the other.
+    // Removing a field can make distinct keys equal.
     #[inline(never)]
-    fn keyed_list(&mut self, list: &List, less: usize, at: At<'_, 'a>) -> Result<(), PakError> {
+    fn keyed_list(
+        &mut self,
+        list: &List,
+        collision: usize,
+        at: At<'_, 'a>,
+    ) -> Result<(), PakError> {
         let first = self.keys.len();
         self.list(list, at)?;
-        if self.stuck {
+        if self.needs_reset {
             self.keys.truncate(first);
             return Ok(());
         }
@@ -804,56 +800,49 @@ impl<'a> Convert<'_, 'a> {
             return Ok(());
         }
 
-        let less = &self.plan.less[less];
-        Err(PakError::new(format!(
+        let collision = &self.plan.collisions[collision];
+        Err(PakError::type_changed(format!(
             "two {} in {} are the same without {}",
-            less.what, less.path, less.without
+            collision.what, collision.path, collision.without
         )))
     }
 
     #[inline(never)]
     fn list(&mut self, list: &List, at: At<'_, 'a>) -> Result<(), PakError> {
-        let (items, bits, keyed) = (&list.items, list.bits, list.less.is_some());
-        let reader = match at {
-            At::Message(reader) => reader,
+        let (count, packed, from) = match at {
+            At::Message(reader) => {
+                let count = reader.count();
+                let (count, packed) = count.map_err(|failed| reader.why(failed))?;
+                (count, packed, Within::Message(reader))
+            }
             At::Row(Cols::List(lengths, cols)) => {
-                let count = lengths.next()? as usize;
-                self.limited(list.limit, count);
-                self.writer.unsigned(count as u64 * 2);
-                if count == 0 {
-                    return Ok(());
-                }
-
-                self.enter(1)?;
-                self.adds(list.grows.saturating_mul(count));
-                let begin = self.writer.bytes.len();
-                self.rows(items, bits, count, keyed, cols)?;
-                if list.joins {
-                    self.join_bits(begin)?;
-                }
-                self.leave(1);
-                return Ok(());
+                (lengths.next()? as usize, false, Within::Row(cols))
             }
             At::Row(_) => return Err(misplaced()),
         };
 
-        let count = reader.count(usize::MAX);
-        let (count, packed) = count.map_err(|failed| reader.why(failed))?;
-        self.limited(list.limit, count);
+        self.check_limit(list.limit, count);
         self.writer.unsigned(count as u64 * 2);
         if count == 0 && !packed {
             return Ok(());
         }
 
         self.enter(1)?;
-        self.charge_rows(list.old, count)?;
-        self.adds(list.grows.saturating_mul(count));
-        let begin = self.writer.bytes.len();
-        match packed {
-            true => self.table(list, count, reader)?,
-            false => self.items(items, bits, count, keyed, reader)?,
+        // `open_list` already charged for all the rows in a column.
+        if let Within::Message(_) = from {
+            self.charge_rows(list.old, count)?;
         }
-        if list.joins {
+        self.check_packing(list.items[0], count);
+        self.add_memory(list.grows.saturating_mul(count));
+
+        let keyed = list.collision.is_some();
+        let begin = self.writer.bytes.len();
+        match from {
+            Within::Message(reader) if packed => self.table(list, count, reader)?,
+            Within::Message(reader) => self.items(&list.items, list.bits, count, keyed, reader)?,
+            Within::Row(cols) => self.rows(&list.items, list.bits, count, keyed, cols)?,
+        }
+        if list.bits == Bits::Join {
             self.join_bits(begin)?;
         }
         self.leave(1);
@@ -869,38 +858,42 @@ impl<'a> Convert<'_, 'a> {
     ) -> Result<(), PakError> {
         reader.check_table(count)?;
         let chunk = match self.nodes[list.old].parts() {
-            [item] if self.nodes[item.node].is_long() => usize::MAX,
+            [item] if self.nodes[item.node].single_chunk() => usize::MAX,
             _ => CHUNK,
         };
 
-        let mut left = count;
-        while left > 0 {
-            let rows = left.min(chunk);
+        let mut remaining = count;
+        while remaining > 0 {
+            let rows = remaining.min(chunk);
             let tables = self.tables;
             let mut cols = self.open_items(list.old, &list.items, rows, reader)?;
-            self.rows(&list.items, list.bits, rows, list.less.is_some(), &mut cols)?;
+            self.rows(
+                &list.items,
+                list.bits,
+                rows,
+                list.collision.is_some(),
+                &mut cols,
+            )?;
 
-            self.budget.refund(self.tables - tables);
+            let opened = self.tables - tables;
+            self.budget.refund(opened - opened / 4);
             self.tables = tables;
-            left -= rows;
+            remaining -= rows;
         }
         Ok(())
     }
 
-    /// The items of a list or an array that isn't in a table.
     fn items(
         &mut self,
         items: &[usize],
-        bits: bool,
+        bits: Bits,
         count: usize,
         keyed: bool,
         reader: &mut Reader<'a>,
     ) -> Result<(), PakError> {
         let length = match items {
-            [item] if bits && !self.is_number(*item) => {
-                return self.split_bits(*item, count, reader);
-            }
-            _ if bits => Some(count.div_ceil(8)),
+            [item] if bits == Bits::Split => return self.split_bits(*item, count, reader),
+            _ if bits == Bits::Packed => Some(count.div_ceil(8)),
             [item] => match &self.plan.steps[*item] {
                 Step::Number(from, to) if from == to => {
                     from.raw().map(|size| size.saturating_mul(count))
@@ -930,7 +923,6 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    /// Bools are bits in a list of them, and one with an Option around it isn't anymore.
     #[inline(never)]
     fn split_bits(
         &mut self,
@@ -941,9 +933,9 @@ impl<'a> Convert<'_, 'a> {
         let bytes = reader.take(count.div_ceil(8))?;
         self.charge(count)?;
 
-        let mut left = count;
+        let mut remaining = count;
         for &byte in bytes {
-            let used = left.min(8);
+            let used = remaining.min(8);
             if u32::from(byte) >> used != 0 {
                 let got = Some(byte.into());
                 return Err(PakError::invalid("unused bits aren't zero", got));
@@ -951,16 +943,15 @@ impl<'a> Convert<'_, 'a> {
             for bit in 0..used {
                 self.put_number(item, (byte >> bit & 1).into())?;
             }
-            left -= used;
+            remaining -= used;
         }
         Ok(())
     }
 
-    /// The same from their columns, one for each of `items`.
     fn rows(
         &mut self,
         items: &[usize],
-        bits: bool,
+        bits: Bits,
         count: usize,
         keyed: bool,
         cols: &mut [Cols<'a>],
@@ -975,15 +966,15 @@ impl<'a> Convert<'_, 'a> {
         if let ([item], [Cols::Number(lanes)]) = (items, &mut *cols)
             && let &Step::Number(from, to) = &self.plan.steps[*item]
         {
-            if bits {
+            if bits == Bits::Packed {
                 return self.bits(count, || lanes.next());
             }
             if from == to && from.bits == 8 {
-                let mut left = count;
-                while left > 0 {
-                    let bytes = lanes.next_bytes(left)?;
+                let mut remaining = count;
+                while remaining > 0 {
+                    let bytes = lanes.next_bytes(remaining)?;
                     self.writer.bytes.extend_from_slice(bytes);
-                    left -= bytes.len();
+                    remaining -= bytes.len();
                 }
                 return Ok(());
             }
@@ -1003,10 +994,9 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    /// And the other way round, they each have a byte since `begin`.
     #[inline(never)]
     fn join_bits(&mut self, begin: usize) -> Result<(), PakError> {
-        if self.stuck {
+        if self.needs_reset {
             return Ok(());
         }
 
@@ -1027,17 +1017,23 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    /// Without an Option or a Box around it.
-    fn is_number(&self, item: usize) -> bool {
-        matches!(self.plan.steps[item], Step::Number(..))
-    }
-
-    /// For the ones that don't have bytes or a column of their own.
     fn put_number(&mut self, mut step: usize, value: u128) -> Result<(), PakError> {
         loop {
             match self.plan.steps[step] {
+                Step::Hidden(item) => {
+                    #[cfg(feature = "zeroize")]
+                    self.writer.mark_secret();
+                    let start = self.writer.bytes.len();
+                    self.writer.bytes.push(0);
+                    self.put_number(item, value)?;
+
+                    // A u128 needs at most 19 bytes, so the length fits in one byte.
+                    let length = self.writer.bytes.len() - start - 1;
+                    self.writer.bytes[start] = length as u8;
+                    return Ok(());
+                }
                 Step::Wrapped { item, some, grows } => {
-                    self.adds(grows);
+                    self.add_memory(grows);
                     if some {
                         self.writer.length(1);
                     }
@@ -1047,7 +1043,10 @@ impl<'a> Convert<'_, 'a> {
                     self.write_number(from, to, value);
                     return Ok(());
                 }
-                Step::Problem { why, .. } => return self.gets_stuck(why),
+                Step::Problem { .. } => {
+                    self.needs_reset = true;
+                    return Ok(());
+                }
                 _ => return Err(misplaced()),
             }
         }
@@ -1058,14 +1057,14 @@ impl<'a> Convert<'_, 'a> {
         count: usize,
         mut next: impl FnMut() -> Result<u64, PakError>,
     ) -> Result<(), PakError> {
-        let mut left = count;
-        while left > 0 {
+        let mut remaining = count;
+        while remaining > 0 {
             let mut byte = 0;
-            for bit in 0..left.min(8) {
+            for bit in 0..remaining.min(8) {
                 byte |= (next()? as u8) << bit;
             }
             self.writer.bytes.push(byte);
-            left = left.saturating_sub(8);
+            remaining = remaining.saturating_sub(8);
         }
         Ok(())
     }
@@ -1092,29 +1091,7 @@ impl<'a> Convert<'_, 'a> {
     }
 }
 
-impl<'a> At<'_, 'a> {
-    /// The bytes of a handwritten type or a secret, all the rows of a table have them in one piece.
-    fn stream(
-        self,
-        read: impl FnOnce(&mut Reader<'a>) -> Result<(), PakError>,
-    ) -> Result<(), PakError> {
-        match self {
-            At::Message(reader) => read(reader),
-            At::Row(Cols::Stream(reader, left)) => {
-                read(reader)?;
-                *left = left.saturating_sub(1);
-                match left {
-                    0 => reader.end(),
-                    _ => Ok(()),
-                }
-            }
-            At::Row(_) => Err(misplaced()),
-        }
-    }
-}
-
 impl Cols<'_> {
-    /// An array of bytes, or something that looks like one.
     fn bytes(&mut self, bytes: &mut [u8]) -> Result<(), PakError> {
         let Self::Bytes(lanes) = self else {
             return Err(misplaced());
@@ -1129,7 +1106,6 @@ impl Cols<'_> {
 }
 
 impl Number {
-    /// How many bytes it always takes, for the ones that aren't LEB128.
     fn raw(self) -> Option<usize> {
         match (self.what, self.bits) {
             (What::Float, bits) => Some(bits as usize / 8),
@@ -1138,7 +1114,6 @@ impl Number {
         }
     }
 
-    /// Signed ones come out with their sign all the way up.
     fn read(self, at: At<'_, '_>) -> Result<u128, PakError> {
         let value = match at {
             At::Message(reader) => self.read_plain(reader)?,

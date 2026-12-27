@@ -1,7 +1,9 @@
 use super::boxes::shared_size;
+#[cfg(feature = "arrayvec")]
+use crate::get_max;
 use crate::{
-    Encode, Failed, Fill, GetMax, Guard, MaxLen, Pak, PakError, PakReason, Parts, Reader, Shape,
-    Sink, Slots, Source, TABLE_STACK, Walk, Writer,
+    Encode, Failed, Fill, Guard, Held, MaxLen, Most, Pak, PakError, PakReason, Parts, Reader,
+    Shape, Sink, Slots, Source, TABLE_STACK, Walk, Writer,
     sealed::Sealed,
     slot, stack_size,
     table::{CHUNK, Group, array_columns, read, write},
@@ -23,22 +25,18 @@ impl<T> Fill<T> for Vec<T> {
 
     #[inline]
     fn reserve(&mut self, count: usize) -> Result<(), PakError> {
-        // A String this size doesn't ask first either.
         if self.capacity() == 0 && count.saturating_mul(size_of::<T>()) <= 1024 {
             *self = Self::with_capacity(count);
             return Ok(());
         }
 
-        match self.try_reserve_exact(count) {
-            Ok(()) => Ok(()),
-            Err(error) => Err(PakReason::Allocation { count, error }.into()),
-        }
+        self.try_reserve_exact(count)
+            .map_err(|error| PakReason::Allocation { count, error }.into())
     }
 
     #[cfg_attr(fast, inline(always))]
     fn add(&mut self, value: T) -> Result<(), PakError> {
-        // `reserve` made room for all of them, so this never happens. LLVM doesn't know that, and as
-        // long as push might grow or something might drop, every row gets built on the stack first.
+        // Unreachable after reserve. Without this check and `forget`, LLVM builds each row on the stack.
         if self.len() == self.capacity() {
             mem::forget(value);
             return Err(wrong_length());
@@ -88,7 +86,6 @@ pub fn array<T: Pak, const N: usize>(
     secret: bool,
     mut next: impl FnMut() -> Result<T, Failed>,
 ) -> Result<[T; N], Failed> {
-    // On the stack twice is fine for a small one.
     if const { N <= 256 && size_of::<[T; N]>() <= 1024 } {
         let mut values = ArrayVec::<T, N>::new();
         let mut guard = Guard::new(
@@ -112,7 +109,7 @@ pub fn array<T: Pak, const N: usize>(
     }
     guard.disarm();
 
-    // A field in here can be secret when the array isn't, and moving it out leaves a copy.
+    // Moving the array out leaves a copy of any secret fields in the Vec.
     #[cfg(feature = "zeroize")]
     {
         let array = values.drain(..).collect::<ArrayVec<T, N>>().into_inner();
@@ -126,15 +123,20 @@ pub fn array<T: Pak, const N: usize>(
 
 macro_rules! list {
     (
-        $ty:ty, $label:literal, $inline:expr, $(const $n:ident,)? $(where $bound:ident,)?
+        $ty:ty, $label:literal, $inline:expr; $(const $n:ident;)? $(where $bound:ident;)?
         put |$value:ident, $sink:ident| $put:expr,
-        get |$source:ident, $max:ident| $get:expr,
+        get |$source:ident| $get:expr,
         wipe |$wiped:ident, $secret:ident| $wipe:expr,
-        $(encode { $($encode:item)* } decode { $($decode:item)* })?
+        $(encode { $($encode:item)* })?
+        $(decode { $($decode:item)* })?
     ) => {
         impl<T: Encode $(+ $bound)? $(, const $n: usize)?> Encode for $ty {
+            type Bytes = T::Bytes;
+
+            const SHOWS: bool = T::SHOWS;
             const INLINE: usize = $inline;
             const SLOTS: Slots = Slots::LIST;
+            const MOST: Most = Most::sent_list::<T>(T::MOST, Self::HELD.room, 0);
 
             #[cfg(feature = "zeroize")]
             fn wipe(&mut self, $secret: bool) {
@@ -151,11 +153,9 @@ macro_rules! list {
                 walk.list(Group::list::<T>(slot::<T>()));
             }
 
-            // Most of what's in a list packs, so a long one only gets some to start with.
             #[inline]
             fn initial_capacity(&self) -> usize {
-                let bytes = self.len().saturating_mul(T::INLINE.min(8));
-                bytes.min(4096) + 4
+                initial_capacity::<T>(self.len())
             }
 
             #[inline]
@@ -166,7 +166,7 @@ macro_rules! list {
 
             $($($encode)*)?
 
-            through!(encode);
+            encode_data!();
         }
         impl<T: Pak $(+ $bound)? $(, const $n: usize)?> Pak for $ty {
             fn parts(parts: &mut impl Parts) {
@@ -174,45 +174,31 @@ macro_rules! list {
             }
 
             #[inline]
-            fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
-                Self::get_max(source, usize::MAX)
+            fn get_from<'a, S: Source<'a>>($source: &mut S) -> Result<Self, Failed> {
+                $get
             }
 
             $($($decode)*)?
 
-            through!(decode);
+            decode_data!();
         }
         impl<T $(: $bound)? $(, const $n: usize)?> Sealed for $ty {}
         impl<T: Encode $(+ $bound)? $(, const $n: usize)?> MaxLen for $ty {
-            #[inline]
-            fn max_len_count(&self) -> usize {
-                self.len()
-            }
-        }
-        impl<T: Pak $(+ $bound)? $(, const $n: usize)?> GetMax for $ty {
-            #[inline]
-            fn get_max<'a, S: Source<'a>>(
-                $source: &mut S,
-                $max: usize,
-            ) -> Result<Self, Failed> {
-                $get
-            }
+            const HELD: Held = Held {
+                $(room: $n,)?
+                ..Held::list(T::MOST, slot::<T>())
+            };
         }
     };
 }
 macro_rules! shared_list {
     ($ptr:ident, $label:literal) => {
         list!(
-            $ptr<[T]>,
-            $label,
-            shared_size::<T>(16),
-            put | values,
-            sink | sink.list::<T>(values, const { slot::<T>() }),
-            get | source,
-            max | {
-                let mut values = read_list(source, max)?;
+            $ptr<[T]>, $label, shared_size::<T>(16);
+            put |values, sink| sink.list::<T>(values, const { slot::<T>() }),
+            get |source| {
+                let mut values = Vec::<T>::get_from(source)?;
                 let guard = Guard::new(&mut values, Encode::wipe, source.is_secret());
-                // The list is there twice for a moment.
                 source.charge(guard.len().saturating_mul(const { slot::<T>() }))?;
                 guard.disarm();
 
@@ -221,8 +207,7 @@ macro_rules! shared_list {
                 values.spare_capacity_mut().zeroize();
                 Ok(shared)
             },
-            wipe | values,
-            secret | {
+            wipe |values, secret| {
                 if let Some(values) = Self::get_mut(values) {
                     values.iter_mut().for_each(|value| value.wipe(secret));
                 }
@@ -231,24 +216,20 @@ macro_rules! shared_list {
     };
 }
 
-#[cfg_attr(fast, inline(always))]
-fn read_list<'a, T: Pak, S: Source<'a>>(source: &mut S, max: usize) -> Result<Vec<T>, Failed> {
-    source.list(max, const { slot::<T>() }, Encode::wipe)
+#[inline]
+pub fn initial_capacity<T: Encode>(count: usize) -> usize {
+    let item = T::INLINE.min(8) + usize::from(T::HANDWRITTEN);
+    count.saturating_mul(item).min(4096) + 4
 }
 
 list!(
-    Vec<T>,
-    "Vec",
-    shared_size::<T>(16),
-    put | values,
-    sink | sink.list::<T>(values, const { slot::<T>() }),
-    get | source,
-    max | read_list(source, max),
-    wipe | values,
-    secret | {
+    Vec<T>, "Vec", shared_size::<T>(16);
+    put |values, sink| sink.list::<T>(values, const { slot::<T>() }),
+    get |source| source.list(const { slot::<T>() }, Encode::wipe),
+    wipe |values, secret| {
         values.iter_mut().for_each(|value| value.wipe(secret));
 
-        // A small enum variant can carry a secret from before it in the bytes it doesn't use.
+        // A smaller enum variant can leave bytes from the previous variant untouched.
         values.clear();
         values.spare_capacity_mut().zeroize();
     },
@@ -269,20 +250,15 @@ list!(
     }
 );
 list!(
-    Box<[T]>,
-    "Box<[_]>",
-    shared_size::<T>(16),
-    put | values,
-    sink | sink.list::<T>(values, const { slot::<T>() }),
-    get | source,
-    max | read_list(source, max).map(Vec::into_boxed_slice),
-    wipe | values,
-    secret | mem::take(values).into_vec().wipe(secret),
+    Box<[T]>, "Box<[_]>", shared_size::<T>(16);
+    put |values, sink| sink.list::<T>(values, const { slot::<T>() }),
+    get |source| Vec::<T>::get_from(source).map(Vec::into_boxed_slice),
+    wipe |values, secret| mem::take(values).into_vec().wipe(secret),
 );
 list!(
-    Cow<'_, [T]>, "Cow<[_]>", shared_size::<T>(16), where Clone,
+    Cow<'_, [T]>, "Cow<[_]>", shared_size::<T>(16); where Clone;
     put |values, sink| sink.list::<T>(values, const { slot::<T>() }),
-    get |source, max| read_list(source, max).map(Cow::Owned),
+    get |source| Vec::<T>::get_from(source).map(Cow::Owned),
     wipe |values, secret| {
         if let Cow::Owned(values) = values {
             values.wipe(secret);
@@ -290,18 +266,13 @@ list!(
     },
 );
 list!(
-    VecDeque<T>,
-    "VecDeque",
-    shared_size::<T>(16),
-    put | values,
-    sink | match values.as_slices() {
+    VecDeque<T>, "VecDeque", shared_size::<T>(16);
+    put |values, sink| match values.as_slices() {
         (values, []) => sink.list::<T>(values, const { slot::<T>() }),
         (first, second) => T::put_deque(first, second, sink),
     },
-    get | source,
-    max | read_list(source, max).map(Self::from),
-    wipe | values,
-    secret | Vec::from(mem::take(values)).wipe(secret),
+    get |source| Vec::<T>::get_from(source).map(Self::from),
+    wipe |values, secret| Vec::from(mem::take(values)).wipe(secret),
 );
 shared_list!(Rc, "Rc<[_]>");
 #[cfg(target_has_atomic = "ptr")]
@@ -309,12 +280,14 @@ shared_list!(Arc, "Arc<[_]>");
 #[cfg(feature = "arrayvec")]
 list!(
     ArrayVec<T, N>, "ArrayVec<_, {}>",
-    crate::aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[4, T::INLINE.saturating_mul(N)]]), const N,
+    crate::struct_size::<Self>(&[4, T::INLINE.saturating_mul(N)]); const N;
     put |values, sink| sink.list::<T>(values, const { slot::<T>() }),
-    get |source, max| {
+    get |source| {
         let mut values = Self::new();
         let mut guard = Guard::new(&mut values, Encode::wipe, source.is_secret());
-        source.fill(&mut *guard, max.min(N), const { slot::<T>() })?;
+        get_max::<Self, _, _>(source, N, |source| {
+            source.fill(&mut *guard, const { slot::<T>() })
+        })?;
 
         guard.disarm();
         Ok(values)
@@ -322,19 +295,22 @@ list!(
     wipe |values, secret| values.iter_mut().for_each(|value| value.wipe(secret)),
     encode {
         const BORROWS: bool = T::BORROWS;
-        const ALIGN: usize = crate::alignment::<Self>(T::BORROWS, &[T::ALIGN]);
+        const ALIGN: usize = crate::alignment::<Self>(&[T::ALIGN]);
     }
-    decode {}
 );
 
 impl<T: Encode, const N: usize> Encode for [T; N] {
-    // Going through a lot of nothing still takes time, so an item is at least a byte.
+    type Bytes = T::Bytes;
+
+    const SHOWS: bool = T::SHOWS;
+    // Decoding [(); N] still loops N times.
     const INLINE: usize = match T::INLINE {
         0 => N,
         size => size.saturating_mul(N),
     };
-    const STACK: usize = stack_size(Self::INLINE.saturating_add(TABLE_STACK), &[&[T::STACK]]);
+    const STACK: usize = stack_size(Self::INLINE.saturating_add(TABLE_STACK), &[T::STACK]);
     const SLOTS: Slots = Slots::array::<T>(N);
+    const MOST: Most = T::MOST.array(N);
     const ITEMS: Slots = if Self::FLAT {
         Slots::GROUP
     } else {
@@ -416,7 +392,7 @@ impl<T: Encode, const N: usize> Encode for [T; N] {
         T::put_flat(rows, values.as_flattened(), writer)
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl<T: Pak, const N: usize> Pak for [T; N] {
     fn parts(parts: &mut impl Parts) {
@@ -483,13 +459,8 @@ impl<T: Pak, const N: usize> Pak for [T; N] {
             return T::get_flat(reader, count, packed);
         }
 
-        let mut values = Vec::new();
-        let mut guard = Guard::new(&mut values, wipe, reader.is_secret());
-        reader.rows(count, packed, &mut *guard)?;
-
-        guard.disarm();
-        Ok(values)
+        reader.read_list(count, packed, wipe)
     }
 
-    through!(decode);
+    decode_data!();
 }

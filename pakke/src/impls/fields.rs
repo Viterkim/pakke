@@ -1,4 +1,5 @@
-use crate::{Encode, Failed, Pak, PakError, Shape, Sink, Slots, Source, Walk};
+use crate::{Encode, Failed, Most, Pak, PakError, Shape, Sink, Slots, Source, Walk};
+use alloc::vec::Vec;
 #[cfg(feature = "zeroize")]
 use core::mem;
 use core::{
@@ -12,17 +13,25 @@ use core::{
 #[cfg(feature = "std")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Both halves for a type that goes out as these fields. Somebody can have a `Range` of their own, so the shape says whose it is.
 macro_rules! fields {
-    ($name_of:literal, $type:ident $(<$param:ident>)?, |$value:ident| { $($name:ident: $ty:ty = $get:expr),+ $(,)? }
-        $(skip($skipped:ty))? $(check $check:block)? $(wipe |$wiped:ident, $secret:ident| $wipe:block)? => $build:expr
+    (
+        $label:literal, $type:ident $(<$param:ident>)?, |$value:ident| {
+            $($name:ident: $ty:ty = $get:expr),+ $(,)?
+        }
+        $(skip($skipped:ty))? $(check $check:block)?
+        $(wipe |$wiped:ident, $secret:ident| $wipe:block)?
+        => $build:expr
     ) => {
         impl $(<$param: $crate::Encode>)? $crate::Encode for $type $(<$param>)? {
-            const INLINE: usize = $crate::aggregate_size::<Self>(Self::BORROWS, Self::ALIGN, &[&[$(<$ty>::INLINE,)+ $(<$skipped>::INLINE)?]]);
-            const STACK: usize = $crate::stack_size(Self::INLINE, &[&[$(<$ty>::STACK),+]]);
+            type Bytes = sent_bytes!($(<$ty as $crate::Encode>::Bytes),+);
+
+            const SHOWS: bool = $(<$ty as $crate::Encode>::SHOWS)||+;
+            const INLINE: usize = $crate::struct_size::<Self>(&[$(<$ty>::INLINE,)+ $(<$skipped>::INLINE)?]);
+            const STACK: usize = $crate::stack_size(Self::INLINE, &[$(<$ty>::STACK),+]);
             const SLOTS: $crate::Slots = $crate::Slots::sum(&[$(<$ty>::SLOTS),+]);
+            const MOST: $crate::Most = $crate::Most::fields([$(<$ty>::MOST),+]);
             const BORROWS: bool = $(<$ty>::BORROWS)||+;
-            const ALIGN: usize = $crate::alignment::<Self>(Self::BORROWS, &[$(<$ty>::ALIGN),+]);
+            const ALIGN: usize = $crate::alignment::<Self>(&[$(<$ty>::ALIGN),+]);
 
             $(
                 #[cfg(feature = "zeroize")]
@@ -33,7 +42,7 @@ macro_rules! fields {
             )?
 
             fn wire_shape(shape: &mut impl $crate::Shape) {
-                shape.record("struct", $name_of, &[]);
+                shape.record("struct", $label, &[]);
                 $(shape.field::<$ty>(stringify!($name), None);)+
             }
 
@@ -45,6 +54,7 @@ macro_rules! fields {
             fn put_in<S: $crate::Sink>(&self, sink: &mut S) -> Result<(), $crate::PakError> {
                 let $value = self;
                 $($check)?
+
                 $(
                     if let Err(error) = <$ty as $crate::Encode>::put_in($get, sink) {
                         return Err(error.in_field(stringify!($type), stringify!($name)));
@@ -53,7 +63,7 @@ macro_rules! fields {
                 Ok(())
             }
 
-            through!(encode);
+            encode_data!();
         }
         impl $(<$param: $crate::Pak>)? $crate::Pak for $type $(<$param>)? {
             fn parts(parts: &mut impl $crate::Parts) {
@@ -66,9 +76,7 @@ macro_rules! fields {
                 let guards = ($({
                     $name = match <$ty as $crate::Pak>::get_from(source) {
                         Ok(value) => value,
-                        Err(_) => {
-                            return Err(source.blame(stringify!($type), stringify!($name)));
-                        }
+                        Err(_) => return Err(source.blame(stringify!($type), stringify!($name))),
                     };
                     $crate::Guard::new(&mut $name, $crate::Encode::wipe, source.is_secret())
                 },)+);
@@ -77,7 +85,7 @@ macro_rules! fields {
                 source.check($build)
             }
 
-            through!(decode);
+            decode_data!();
         }
     };
 }
@@ -121,7 +129,10 @@ fields!("std::SocketAddrV6", SocketAddrV6, |addr| {
 } => Ok(Self::new(ip, port, flowinfo, scope_id)));
 
 impl Encode for SocketAddr {
+    type Bytes = Vec<u8>;
+
     const INLINE: usize = size_of::<Self>();
+    const MOST: Most = Most::variants([SocketAddrV4::MOST, SocketAddrV6::MOST]);
     const STACK: usize = 0;
     const SLOTS: Slots = Slots::variants(2, 2);
 
@@ -147,7 +158,7 @@ impl Encode for SocketAddr {
         }
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl Pak for SocketAddr {
     #[inline]
@@ -159,7 +170,7 @@ impl Pak for SocketAddr {
         }
     }
 
-    through!(decode);
+    decode_data!();
 }
 
 fields!("std::Range", Range<T>, |range| {
@@ -178,7 +189,6 @@ fields!("std::RangeInclusive", RangeInclusive<T>, |range| {
         return Err(PakError::new("cannot encode an exhausted RangeInclusive"));
     }
 } wipe |range, secret| {
-    // Nobody gets to change the ends while they're in there.
     if let (Some(start), Some(end)) = (T::empty(), T::empty()) {
         let (mut start, mut end) = mem::replace(range, start..=end).into_inner();
         start.wipe(secret);
@@ -199,7 +209,10 @@ fields!("std::Reverse", Reverse<T>, |wrapper| {
 } => Ok(Self(value)));
 
 impl<T: ?Sized> Encode for PhantomData<T> {
+    type Bytes = Vec<u8>;
+
     const INLINE: usize = 0;
+    const MOST: Most = Most::NOTHING;
     const STACK: usize = 0;
     const SLOTS: Slots = Slots::NONE;
 
@@ -214,7 +227,7 @@ impl<T: ?Sized> Encode for PhantomData<T> {
         Ok(())
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl<T: ?Sized> Pak for PhantomData<T> {
     #[cfg_attr(fast, inline(always))]
@@ -222,11 +235,14 @@ impl<T: ?Sized> Pak for PhantomData<T> {
         Ok(PhantomData)
     }
 
-    through!(decode);
+    decode_data!();
 }
 
 impl Encode for Ordering {
+    type Bytes = Vec<u8>;
+
     const INLINE: usize = 1;
+    const MOST: Most = Most::number(1);
     const STACK: usize = 0;
     const SLOTS: Slots = Slots::variants(3, 0);
 
@@ -248,7 +264,7 @@ impl Encode for Ordering {
         Ok(())
     }
 
-    through!(encode);
+    encode_data!();
 }
 impl Pak for Ordering {
     #[inline]
@@ -261,5 +277,5 @@ impl Pak for Ordering {
         }
     }
 
-    through!(decode);
+    decode_data!();
 }

@@ -1,4 +1,4 @@
-use crate::encode::{gives_up_secret, has_found_secret};
+use crate::encode::{has_nested_secret, propagate_secret};
 use alloc::{string::String, vec::Vec};
 use core::{
     fmt::{Result as FmtResult, Write},
@@ -7,26 +7,43 @@ use core::{
 };
 use zeroize::Zeroize;
 
+pub fn wipe(bytes: &mut [u8]) {
+    let (start, words, end) = bytemuck::pod_align_to_mut::<u8, u128>(bytes);
+    start.zeroize();
+    words.zeroize();
+    end.zeroize();
+}
+
+// Spare capacity can still contain a previous message.
+pub fn wipe_all(bytes: &mut Vec<u8>) {
+    bytes.resize(bytes.capacity(), 0);
+    wipe(bytes);
+    bytes.clear();
+}
+
 #[derive(Default)]
 pub struct Places {
     pub ranges: Vec<Range<usize>>,
-    /// How many of the secrets these are. One in a message that somebody made by hand isn't in here.
+    pub known: usize,
+}
+
+#[derive(Default)]
+pub struct Marks {
+    pub secrets: usize,
+    pub ranges: usize,
     pub known: usize,
 }
 
 #[derive(Default)]
 pub struct Buffer {
     bytes: Vec<u8>,
-    /// How many secrets went in here. After the first one all of it gets wiped.
-    pub secrets: usize,
-    /// Where those are, when `explain` asks.
+    secrets: usize,
     pub places: Option<Places>,
-    /// It came with somebody else's bytes in it, and those can be a secret too.
-    lent: bool,
-    /// How far the bytes went before some got cut off. Those have to go too when it's a secret after all.
-    cut: usize,
-    /// The type around this message already had a secret from another one.
-    pub found: bool,
+    // `encode_into` can start with secrets already in the buffer.
+    reused: bool,
+    // We may only find out we're inside a secret after truncating.
+    truncated_end: usize,
+    pub outer_secret: bool,
 }
 impl Buffer {
     #[inline]
@@ -36,20 +53,39 @@ impl Buffer {
         buffer
     }
 
-    pub fn lent(bytes: Vec<u8>) -> Self {
+    pub fn reused(bytes: Vec<u8>) -> Self {
         let mut buffer = Self::default();
         buffer.bytes = bytes;
-        buffer.lent = true;
+        buffer.reused = true;
         buffer
     }
 
     pub fn mark_secret(&mut self) {
         self.secrets += 1;
-        self.wipe_cut();
+        self.wipe_truncated();
     }
 
-    /// These bytes just went in at the end.
-    pub fn place_all(&mut self, from: &Self) {
+    pub fn marks(&self) -> Marks {
+        let mut marks = Marks {
+            secrets: self.secrets,
+            ..Marks::default()
+        };
+        if let Some(places) = &self.places {
+            marks.ranges = places.ranges.len();
+            marks.known = places.known;
+        }
+        marks
+    }
+
+    pub fn restore_marks(&mut self, marks: Marks) {
+        self.secrets = marks.secrets;
+        if let Some(places) = &mut self.places {
+            places.ranges.truncate(marks.ranges);
+            places.known = marks.known;
+        }
+    }
+
+    pub fn append_secret_ranges(&mut self, from: &Self) {
         let start = self.len() - from.len();
         if let Some(places) = &mut self.places
             && from.is_secret()
@@ -87,7 +123,7 @@ impl Buffer {
 
     #[cold]
     fn grow(&mut self, additional: usize) {
-        if self.secrets == 0 && !self.lent && !has_found_secret() {
+        if self.secrets == 0 && !self.reused && !has_nested_secret() {
             self.bytes.reserve(additional);
             return;
         }
@@ -100,7 +136,7 @@ impl Buffer {
         let mut next = Vec::with_capacity(capacity);
         next.extend_from_slice(&self.bytes);
 
-        self.bytes.zeroize();
+        wipe_all(&mut self.bytes);
         self.bytes = next;
     }
 
@@ -123,18 +159,18 @@ impl Buffer {
     }
 
     pub fn truncate(&mut self, length: usize) {
-        self.cut = self.cut.max(self.len());
+        self.truncated_end = self.truncated_end.max(self.len());
         self.bytes.truncate(length);
 
         if self.secrets > 0 {
-            self.wipe_cut();
+            self.wipe_truncated();
         }
     }
 
-    fn wipe_cut(&mut self) {
-        let cut = self.cut.saturating_sub(self.len());
-        self.bytes.spare_capacity_mut()[..cut].zeroize();
-        self.cut = 0;
+    fn wipe_truncated(&mut self) {
+        let count = self.truncated_end.saturating_sub(self.len());
+        self.bytes.spare_capacity_mut()[..count].zeroize();
+        self.truncated_end = 0;
     }
 
     pub fn is_secret(&self) -> bool {
@@ -155,9 +191,8 @@ impl DerefMut for Buffer {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // Nobody took them, so somebody's code failed or panicked.
-        if gives_up_secret(self.found) || self.secrets > 0 {
-            self.bytes.zeroize();
+        if propagate_secret(self.outer_secret) || self.secrets > 0 {
+            wipe_all(&mut self.bytes);
         }
     }
 }

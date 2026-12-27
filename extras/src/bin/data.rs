@@ -95,7 +95,7 @@ struct Row {
     wincode::SchemaWrite,
     wincode::SchemaRead,
 )]
-struct Who {
+struct Member {
     id: u16,
     person: u64,
     name: String,
@@ -115,8 +115,8 @@ fn row(id: u16) -> Row {
     }
 }
 
-fn who(id: u16) -> Who {
-    Who {
+fn member(id: u16) -> Member {
+    Member {
         id,
         person: 9_000_000_000 + u64::from(id) * 17,
         name: format!("Person {id}"),
@@ -205,9 +205,9 @@ fn codec<'a, T: PartialEq, B: AsRef<[u8]> + 'a>(
 struct TableErr {
     input: &'static str,
 }
-fn table(
+fn table<const N: usize>(
     input: &'static str,
-    codecs: [ErResult<Codec, RoundTripErr>; 7],
+    codecs: [ErResult<Codec<'_>, RoundTripErr>; N],
 ) -> ErResult<(), TableErr> {
     let codecs: Vec<_> = codecs.into_iter().er_collect_all(input)?;
 
@@ -221,9 +221,11 @@ fn table(
 
     for i in order {
         let codec = &codecs[i];
-        let bytes = match codec.bytes {
-            n if n < 1000 => n.to_string(),
-            n => format!("{},{:03}", n / 1000, n % 1000),
+        let bytes = codec.bytes;
+        let bytes = if bytes < 1000 {
+            bytes.to_string()
+        } else {
+            format!("{},{:03}", bytes / 1000, bytes % 1000)
         };
 
         println!(
@@ -298,7 +300,7 @@ fn main() -> ErMain {
 
     compare!("1,000 users", (1..=1000).map(user));
     compare!("4,096 rows", (1..=4096).map(row));
-    compare!("4,096 people", (1..=4096).map(who));
+    compare!("4,096 people", (1..=4096).map(member));
     compare!("4,096 booleans", (0..4096).map(|i| i % 3 == 0));
     compare!("4,096 signed bytes", (0..4096).map(|i| (i + 128) as i8));
     compare!("4,096 f64s", (0..4096).map(|i| f64::from(i) / 10.0));
