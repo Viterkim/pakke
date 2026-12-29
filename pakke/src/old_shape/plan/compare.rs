@@ -9,6 +9,9 @@ use crate::{
 };
 use alloc::{borrow::ToOwned, collections::BTreeSet, format, string::String, vec, vec::Vec};
 
+const CHANGED_MESSAGE: &str =
+    "has changed inside `PakBytes`. Pakke can't convert the packed message";
+
 impl<'p> Planner<'p> {
     pub fn compare(&mut self, pair: &Pair) -> Result<Step, PakError> {
         let old = &self.old[pair.old];
@@ -81,7 +84,6 @@ impl<'p> Planner<'p> {
             {
                 self.variants(pair, path, old, new)?
             }
-            // Keep the existing tag when unboxing a `Box<Option<T>>`.
             (_, Form::Enum)
                 if new.is_option() && (old.form != Form::Boxed || options(self.old, old) == 0) =>
             {
@@ -119,6 +121,7 @@ impl<'p> Planner<'p> {
                 item: self.single_item(pair, old, new)?,
                 list: None,
             },
+            (Form::Array(_), Form::List) if new.message.is_some() => self.changed(pair, "")?,
             (Form::Array(count), Form::List) if count <= new.max_len => Step::Array {
                 count,
                 bits: self.bits(pair),
@@ -127,6 +130,15 @@ impl<'p> Planner<'p> {
             },
             (Form::Array(_), Form::List) => {
                 self.changed(pair, &format!(", and only {} fit in there", new.max_len))?
+            }
+            (Form::List, Form::List) if old.message.is_some() != new.message.is_some() => {
+                self.changed(pair, "")?
+            }
+            (Form::List, Form::List) if pair.new.is_some() && !self.same_message(old, new)? => {
+                let fix = self.owners[pair.place.owner].fix;
+                let problem =
+                    self.problem_at(pair.place.link, path, CHANGED_MESSAGE.to_owned(), fix)?;
+                self.problem(pair, path, problem)?
             }
             (Form::List, Form::List) | (Form::Set, Form::Set) | (Form::Map, Form::Map) => {
                 Step::List(List {
@@ -232,6 +244,47 @@ impl<'p> Planner<'p> {
         Ok(items)
     }
 
+    fn same_message(&self, old: &Node<'_>, new: &Node<'_>) -> Result<bool, PakError> {
+        let first = match (old.message, new.message) {
+            (None, None) => return Ok(true),
+            (Some(was), Some(now)) => (was, now),
+            _ => return Ok(false),
+        };
+
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![first];
+        while let Some((was, now)) = pending.pop() {
+            if !seen.insert((was, now)) {
+                continue;
+            }
+            self.budget.charge(STEP_MEMORY)?;
+
+            let (old, new) = (&self.old[was], &self.new[now]);
+            if old.label != new.label
+                || old.is_alias != new.is_alias
+                || old.max_len > new.max_len
+                || old.max_items > new.max_items
+                || old.variants.len() != new.variants.len()
+            {
+                return Ok(false);
+            }
+            pending.extend(old.message.zip(new.message));
+
+            for (before, after) in old.variants.iter().zip(&new.variants) {
+                if before.name != after.name || before.parts.len() != after.parts.len() {
+                    return Ok(false);
+                }
+                for (left, right) in before.parts.iter().zip(&after.parts) {
+                    if left.name != right.name {
+                        return Ok(false);
+                    }
+                    pending.push((left.node, right.node));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn compare_secret(
         &mut self,
         outside: &Pair,
@@ -254,11 +307,13 @@ impl<'p> Planner<'p> {
             if old.form != new.form || old.variants.len() != new.variants.len() {
                 return Ok(Err(reason.to_owned()));
             }
+            if !self.same_message(old, new)? {
+                return Ok(Err(CHANGED_MESSAGE.to_owned()));
+            }
             let is_same = match old.form {
                 Form::Bytes(_) => old.label == new.label,
                 Form::Handwritten => self.names.is_same(old.label, new.label),
                 Form::Enum => old.label == new.label || self.can_rename(pair),
-                // Eight bools share a byte. Values sent `as` bool don't.
                 Form::Array(_) | Form::List => {
                     packs_bools(self.old, old) == packs_bools(self.new, new)
                 }
@@ -346,7 +401,6 @@ fn has_same_bytes(step: &Step, old: &Node<'_>, new: &Node<'_>) -> bool {
         }
         Step::Boxed { grows, .. } => grows.is_some(),
         Step::Array { bits, list, .. } => {
-            // `[u8; 5]` packs into words, `[NonZeroU8; 5]` doesn't.
             let has_same_columns = (old.columns, old.flat) == (new.columns, new.flat);
             bits.unchanged() && list.is_none() && has_same_columns
         }

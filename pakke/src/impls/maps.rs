@@ -1,7 +1,12 @@
 use crate::{
-    Encode, Entry, Failed, Fill, Guard, Most, Pak, PakError, Parts, Shape, Sink, Slots, Source,
-    Walk, alignment, slot, stack_size, struct_size,
-    table::{Group, write::Table},
+    Encode, Entry, Failed, Fill, Guard, Held, Holds, Most, Pak, PakError, Part, Parts, Place,
+    Shape, Sink, Slots, Source, Walk, Weight, alignment,
+    limits::part,
+    slot, stack_size, struct_size,
+    table::{
+        Group,
+        write::{At, Table},
+    },
 };
 #[cfg(feature = "std")]
 use crate::{PakReason, opaque_size};
@@ -15,6 +20,7 @@ use core::mem;
 use core::{
     convert::identity,
     hash::{BuildHasher, Hash},
+    marker::PhantomData,
 };
 #[cfg(feature = "std")]
 use std::collections::{HashMap, HashSet};
@@ -27,7 +33,12 @@ impl<K: Encode, V: Encode> Encode for Pair<K, V> {
     const INLINE: usize = struct_size::<Self>(&[K::INLINE, V::INLINE]);
     const STACK: usize = stack_size(Self::INLINE, &[K::STACK, V::STACK]);
     const SLOTS: Slots = Slots::sum(&[K::SLOTS, V::SLOTS]);
-    const MOST: Most = Most::fields([K::MOST, V::MOST]);
+    const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+    const PLACE: Place = Place {
+        holds: Holds::Row,
+        parts: &[(Part::Key, &K::PLACE), (Part::Value, &V::PLACE)],
+    };
+    const HELD: Held = Held::parts(&[&K::HELD, &V::HELD]);
     const BORROWS: bool = K::BORROWS || V::BORROWS;
     const ALIGN: usize = alignment::<Self>(&[K::ALIGN, V::ALIGN]);
 
@@ -45,12 +56,12 @@ impl<K: Encode, V: Encode> Encode for Pair<K, V> {
 impl<K: Pak, V: Pak> Pak for Pair<K, V> {
     #[cfg_attr(fast, inline(always))]
     fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
-        let Ok(mut key) = K::get_from(source) else {
+        let Ok(mut key) = part!(Self, K, Part::Key, source, K::get_from(source)) else {
             return Err(source.blame("map", "key"));
         };
         let guard = Guard::new(&mut key, Encode::wipe, source.is_secret());
 
-        let Ok(value) = V::get_from(source) else {
+        let Ok(value) = part!(Self, V, Part::Value, source, V::get_from(source)) else {
             return Err(source.blame("map", "value"));
         };
 
@@ -70,8 +81,8 @@ impl<K: Encode, V: Encode> Entry for (&K, &V) {
     }
 
     #[cfg_attr(fast, inline(always))]
-    fn put_row(self, table: &mut Table, depth: usize) -> Result<(), PakError> {
-        let mut row = table.next(Self::Row::SLOTS, depth);
+    fn put_row(self, table: &mut Table, at: At<'_>) -> Result<(), PakError> {
+        let mut row = table.next(Self::Row::SLOTS, at);
         put_pair(self.0, self.1, &mut row)
     }
 }
@@ -82,15 +93,12 @@ fn put_pair<K: Encode, V: Encode, S: Sink>(
     value: &V,
     sink: &mut S,
 ) -> Result<(), PakError> {
-    key.put_in(sink)
+    part!(Pair<K, V>, K, Part::Key, sink, key.put_in(sink))
         .map_err(|error| error.in_field("map", "key"))?;
-    value
-        .put_in(sink)
+    part!(Pair<K, V>, V, Part::Value, sink, value.put_in(sink))
         .map_err(|error| error.in_field("map", "value"))
 }
 
-// A BTree node has eleven slots and can be just under half full. A HashMap keeps an eighth of
-// its slots free, rounds up to a power of two and has at least four.
 const fn entry_size<T: Encode>() -> usize {
     slot::<T>().saturating_mul(3).saturating_add(8)
 }
@@ -109,6 +117,14 @@ const fn hash_table_size<H>() -> usize {
     }
 }
 
+#[cfg(feature = "std")]
+#[cold]
+fn random_order<H>(_: PhantomData<H>) -> PakError {
+    PakError::new(
+        "a HashMap or HashSet has a random order so nobody else gets the same bytes to sign, use a BTreeMap or BTreeSet",
+    )
+}
+
 #[cold]
 fn duplicate(name: &str) -> PakError {
     PakError::new(format!(
@@ -121,7 +137,7 @@ macro_rules! map {
         $ty:ident<$($param:ident),+ $(; $hasher:ident)?>, $inline:expr, $row:ty,
         $($bound:path),+;
         fill $new:expr, $wipe_on_error:expr, $finish:expr;
-        items { $key_name:literal: $key:ident $(, $name:literal: $item:ident)? }
+        items { $key_name:literal $part:path: $key:ident $(, $name:literal: $item:ident)? }
         wipe |$value:ident, $secret:ident| $wipe:expr $(,)?
     ) => {
         impl<$($param: Encode,)+ $($hasher)?> Encode for $ty<$($param,)+ $($hasher)?>
@@ -134,10 +150,21 @@ macro_rules! map {
             const SHOWS: bool = $($param::SHOWS)||+;
             const INLINE: usize = $inline;
             const SLOTS: Slots = Slots::LIST;
-            const MOST: Most = <$row>::MOST
-                .endless(entry_size::<$row>(), <$row>::MIN_ROWS)
-                .with_memory(initial_size::<$row>())
-                .inside();
+            const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+            const PLACE: Place = Place {
+                holds: Holds::Entries,
+                parts: &[($part, &$key::PLACE) $(, (Part::Value, &$item::PLACE))?],
+            };
+            const HELD: Held = Held::map::<$row>(
+                entry_size::<$row>(),
+                initial_size::<$row>(),
+                &[&$key::HELD $(, &$item::HELD)?],
+            );
+
+            fn weigh(&self, weight: &mut Weight) {
+                weight.items += self.len();
+                weight.has_more |= !self.is_empty();
+            }
 
             #[cfg(feature = "zeroize")]
             fn wipe(&mut self, $secret: bool) {
@@ -161,6 +188,7 @@ macro_rules! map {
             }
 
             fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
+                $(sink.unsignable(|| random_order(PhantomData::<$hasher>))?;)?
                 if !self.is_empty() {
                     sink.charge(const { initial_size::<$row>() });
                 }
@@ -184,7 +212,7 @@ macro_rules! map {
                 let mut guard = Guard::new(&mut values, $wipe_on_error, source.is_secret());
 
                 let size = const { entry_size::<$row>() };
-                let count = source.fill::<$row>(&mut *guard, size)?;
+                let count = source.fill::<$row, _>(&mut *guard, size)?;
                 if !guard.is_empty() {
                     source.charge(const { initial_size::<$row>() })?;
                 }
@@ -206,7 +234,7 @@ macro_rules! map {
 map!(
     BTreeMap<K, V>, 64, Pair<K, V>, Ord;
     fill Sorted::Tree(Self::default()), Sorted::wipe, Sorted::tree;
-    items { "key": K, "value": V }
+    items { "key" Part::Key: K, "value": V }
     wipe |map, secret| {
         map.values_mut().for_each(|value| value.wipe(secret));
         for mut key in mem::take(map).into_keys() {
@@ -217,7 +245,7 @@ map!(
 map!(
     BTreeSet<T>, 64, T, Ord;
     fill Sorted::Tree(Self::default()), Sorted::wipe, Sorted::tree;
-    items { "item": T }
+    items { "item" Part::Item: T }
     wipe |set, secret| {
         for mut value in mem::take(set) {
             value.wipe(secret);
@@ -228,7 +256,7 @@ map!(
 map!(
     HashMap<K, V; H>, hash_table_size::<H>(), Pair<K, V>, Eq, Hash;
     fill Self::default(), Encode::wipe, identity;
-    items { "key": K, "value": V }
+    items { "key" Part::Key: K, "value": V }
     wipe |map, secret| {
         map.values_mut().for_each(|value| value.wipe(secret));
         for (mut key, _) in map.drain() {
@@ -240,7 +268,7 @@ map!(
 map!(
     HashSet<T; H>, hash_table_size::<H>(), T, Eq, Hash;
     fill Self::default(), Encode::wipe, identity;
-    items { "item": T }
+    items { "item" Part::Item: T }
     wipe |set, secret| {
         for mut value in set.drain() {
             value.wipe(secret);

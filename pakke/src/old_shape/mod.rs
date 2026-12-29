@@ -11,8 +11,12 @@ pub use defaults::Defaults;
 #[cfg(feature = "std")]
 use crate::explain::reason;
 use crate::{
-    Encode, Pak, PakChange, PakError, PakReason, Reader, SentBytes, Writer, decode::read_varint,
-    encode::encode_sent, file::unpack, memory_budget, own_levels, types::Budget,
+    Encode, Pak, PakChange, PakError, PakReason, Reader, SentBytes, Writer,
+    decode::read_varint,
+    encode::{Effort, encode_sent},
+    file::unpack,
+    memory_budget, own_levels,
+    types::Budget,
 };
 #[cfg(feature = "std")]
 use alloc::string::ToString;
@@ -28,8 +32,8 @@ use shape::{Form, Node, written};
 
 /// Use [`old_shape()`] once per saved [`shape`](crate::shape()).
 ///
-/// For a mix of types, put each `OldShape<T>` in a `Vec<OldShape>` with `.into()`.
-/// You can still [`convert`](Self::convert) the rows.
+/// To [`convert`](Self::convert) rows of different types, put each `OldShape<T>` in a
+/// `Vec<OldShape>` with `.into()`. Use `Vec<OldShape<PakAnySecret>>` if any type contains secrets.
 pub struct OldShape<T = PakAnyType> {
     migration: Option<SharedMigration>,
     is_current: bool,
@@ -259,7 +263,7 @@ fn can_reuse_bytes<T: Pak>(
 ) -> Result<bool, PakError> {
     let (value, secrets) = budget.watch(read);
     value?.wipe(true);
-    Ok(T::Bytes::SECRET || secrets.is_empty())
+    Ok(<T::Bytes as SentBytes>::SECRET || secrets.is_empty())
 }
 
 fn encoded<T: Pak>(mut value: T, changes: Vec<PakChange>) -> Result<Row, PakError> {
@@ -268,7 +272,6 @@ fn encoded<T: Pak>(mut value: T, changes: Vec<PakChange>) -> Result<Row, PakErro
     Ok((encoded?.into_unwiped_vec(), changes))
 }
 
-// A skipped field can grow without changing the shape.
 fn retry_skipped_fields<T>(
     budget: &Budget,
     read: Result<T, PakError>,
@@ -404,7 +407,11 @@ impl Migration {
         {
             budget.record_secret(bytes);
         }
-        converted
+
+        let converted = converted?;
+        let max = T::message_max_in(&converted.writer.bytes);
+        budget.whole(bytes.len(), max.bytes)?;
+        Ok(converted)
     }
 
     fn read<T: Pak>(
@@ -432,7 +439,7 @@ impl Migration {
         check_fields: bool,
     ) -> Result<ConvertedRow, PakError> {
         let _restore = budget.start(memory_budget(bytes.len()), levels)?;
-        budget.within(bytes.len(), max, crate::WHOLE)?;
+        budget.whole(bytes.len(), max)?;
         let depth = budget.depth.get();
         let mut reader = Reader {
             rest: bytes,
@@ -440,14 +447,14 @@ impl Migration {
             budget,
             depth,
             secret: budget.in_secret(),
-            max_len: usize::MAX,
+            limits: None,
         };
         let mut convert = Convert {
             nodes: &self.nodes,
             plan: &self.plan,
             budget,
             writer: Writer {
-                plain: true,
+                effort: Effort::Rows,
                 ..Writer::inside(0)
             },
             depth,
@@ -508,7 +515,6 @@ fn same_name(old: &[Node<'_>], new: &[Node<'_>], types: &Types) -> Result<(), Pa
     .into())
 }
 
-// Derived shapes omit module paths. Two unrelated structs can both be called `Save`.
 fn namesake(old: &[Node<'_>], new: &[Node<'_>], types: &Types) -> Option<(usize, PakError)> {
     let (was, now) = outermost(old, new);
     let (before, after) = (&old[was], &new[now]);
@@ -614,10 +620,10 @@ pub fn read_file<T: Pak + 'static>(
 /// Pass the saved [`shape`](crate::shape()) once, then call [`OldShape::decode`] on each row.
 /// You can share the result across threads.
 ///
-/// Same rules as [`load`](crate::load()), except the outermost type can have any name.
-/// An individual row can still fail, e.g. if it uses a removed variant.
+/// Same rules as [`load`](crate::load()), except you can rename the outermost struct or enum without `was`.
+/// A row that uses a removed variant can fail later in `decode`.
 ///
-/// `name` prefixes changes and errors. For a setting named `zoom` you'd get `zoom was reset`.
+/// `name` prefixes changes and errors. Pass `"settings"` for changes like `settings.zoom was reset`.
 #[track_caller]
 pub fn old_shape<T: Pak>(name: &str, shape: &str) -> Result<OldShape<T>, (PakError, String)> {
     let result = Budget::with(|budget| {
@@ -692,6 +698,30 @@ pub fn compare_shape<T: Encode>(name: &str, shape: &str) -> String {
 }
 
 #[cfg(feature = "std")]
+fn lower_limits(
+    old: &[Node<'_>],
+    new: &[Node<'_>],
+    was: usize,
+    now: usize,
+    lower: &mut Vec<String>,
+) {
+    let (before, after) = (&old[was], &new[now]);
+    if before.has_messages() && after.has_messages() {
+        for (before, after) in before.parts().iter().zip(after.parts()) {
+            lower_limits(old, new, before.node, after.node, lower);
+        }
+        return;
+    }
+
+    if !after.has_length() && after.max_len < before.max_len {
+        lower.push(format!("{} {}", after.max_len, crate::WHOLE));
+    }
+    if after.max_items < before.max_items {
+        lower.push(format!("{} {}", after.max_items, crate::ITEMS));
+    }
+}
+
+#[cfg(feature = "std")]
 pub fn compare_file<T: Encode>(shape: &str) -> String {
     comparison_report(shape, Name::Same, &crate::shape::<T>(), Hook::all_sent::<T>)
 }
@@ -751,12 +781,7 @@ fn comparison_report(
         }
 
         let mut lower = Vec::new();
-        if !new[0].has_length() && new[0].max_len < old[0].max_len {
-            lower.push(format!("{} {}", new[0].max_len, crate::WHOLE));
-        }
-        if new[0].max_items < old[0].max_items {
-            lower.push(format!("{} {}", new[0].max_items, crate::ITEMS));
-        }
+        lower_limits(&old, &new, 0, 0, &mut lower);
         Ok(Some((plan, found, hints, lower)))
     });
     let (plan, found, mut hints, lower) = match found {

@@ -17,7 +17,6 @@ std::thread_local! {
 }
 
 pub fn get(ty: TypeId, packed: &[u8]) -> Option<Option<SharedMigration>> {
-    // `with` can panic during thread teardown.
     KNOWN
         .try_with(|known| {
             known

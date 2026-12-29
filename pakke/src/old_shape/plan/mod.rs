@@ -137,7 +137,6 @@ pub struct Field {
     pub step: usize,
     pub place: Option<usize>,
     pub change: Option<usize>,
-    // Dropping a `None` loses no data, so skip the change.
     pub is_option: bool,
 }
 
@@ -397,7 +396,6 @@ pub struct Pair {
     step: usize,
     old: usize,
     new: Option<usize>,
-    // Resetting two keys to the same default would lose an entry.
     in_key: bool,
     path: String,
     place: Place,
@@ -530,7 +528,6 @@ impl<'p> Planner<'p> {
         let without = names.join(" and ");
         self.budget.charge(holder.path.len() + without.len())?;
 
-        // Byte comparison misses equal sets with different item orders.
         if holder.in_key {
             let reason = format!(
                 "is in a key, and a map or a set in there has to keep everything. {without} isn't in your type, so put it there"
@@ -541,7 +538,6 @@ impl<'p> Planner<'p> {
                 index: problem,
                 skip: None,
             });
-            // Fail on the key so an empty map still loads.
             if let Step::List(list) = &mut self.plan.steps[holder.step] {
                 list.items[0] = step;
             }

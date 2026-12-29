@@ -3,7 +3,7 @@ use super::{
     cache::sum,
     crc::crc32,
     decode::read_varint,
-    encode::{encode_sent, length_of},
+    encode::encode_after,
     memory_budget,
     old_shape::{read_current, read_file},
     shape,
@@ -13,17 +13,18 @@ use super::{
 use alloc::{format, string::String, vec::Vec};
 use core::any::type_name;
 
-// 0xff can't occur in UTF8.
 pub const START: &[u8] = b"\xffpak";
 
 pub const SUM: usize = 4;
+
+const MAX_LENGTH: usize = 10;
 
 const CACHE: u8 = 0xff;
 
 const TEXT_MEMORY: usize = 16;
 
 /// Includes the [`shape`](crate::shape()) so [`load`] can read the file after you change the type.
-/// For a table, save those few hundred bytes once and read the rows with [`old_shape`](crate::old_shape()).
+/// In a table, store one shape for all the rows and read them with [`old_shape`](crate::old_shape()).
 #[track_caller]
 pub fn save<T: Encode>(value: &T) -> Result<T::Bytes, (PakError, String)> {
     match save_plain(value) {
@@ -38,8 +39,8 @@ pub fn save_plain<T: Encode>(value: &T) -> Result<T::Bytes, PakError> {
 
 /// Like [`save`] with 18 bytes in place of the [`shape`](crate::shape()). Only for data you can recreate.
 ///
-/// Even a rename with `was` gives you [`PakReason::OldCache`] on [`load`]. You can change limits
-/// as long as the data still fits.
+/// A rename invalidates the cache, including one marked `was`. Rebuild it when [`load`] returns
+/// [`PakReason::OldCache`]. You can change limits if the data fits.
 #[track_caller]
 pub fn save_cache<T: Encode>(value: &T) -> Result<T::Bytes, (PakError, String)> {
     let mut header = format!("format {FORMAT}\n").into_bytes();
@@ -53,17 +54,24 @@ pub fn save_cache<T: Encode>(value: &T) -> Result<T::Bytes, (PakError, String)> 
 }
 
 fn encode_file<T: Encode>(value: &T, shape: &[u8]) -> Result<T::Bytes, PakError> {
-    let message = encode_sent(value)?;
-    let rest = length_of(shape.len() as u64) + shape.len() + message.len() + SUM;
-
-    let mut file = Vec::with_capacity(START.len() + length_of(rest as u64) + rest);
-    file.extend_from_slice(START);
-    put_length(&mut file, rest);
+    let body = START.len() + MAX_LENGTH + SUM;
+    let mut file = Vec::with_capacity(body + MAX_LENGTH + shape.len());
+    file.resize(body, 0);
     put_length(&mut file, shape.len());
     file.extend_from_slice(shape);
-    file.extend_from_slice(&message);
-    file.extend_from_slice(&crc32(&file).to_le_bytes());
-    Ok(SentBytes::from_vec(file))
+
+    let mut saved = encode_after(file, value)?;
+    let file = saved.as_vec();
+
+    let mut start = START.to_vec();
+    put_length(&mut start, file.len() - body + SUM);
+    file[..start.len()].copy_from_slice(&start);
+    file.copy_within(body.., start.len());
+    file.truncate(file.len() - body + start.len());
+
+    let sum = crc32(file);
+    file.extend_from_slice(&sum.to_le_bytes());
+    Ok(saved)
 }
 
 fn put_length(file: &mut Vec<u8>, mut length: usize) {
@@ -142,13 +150,14 @@ pub fn unpack(budget: &Budget, packed: &[u8]) -> Result<String, PakError> {
 ///   tuple structs. Only the name distinguishes `Kmh(f32)` from `Mph(f32)`.
 /// * Give new fields a `#[pak(default)]`. For an existing field whose value no longer fits, e.g. after
 ///   lowering `max_len`, use `#[pak(reset)]` or the file won't load.
-/// * Removing a variant only breaks files that use it. Put `#[pak(default)]` on the enum to read those
-///   values as the enum's default.
+/// * Put `#[pak(default)]` on the enum to read removed variants as the default. Otherwise a file
+///   that uses a removed variant won't load.
 ///
 /// # What stays strict
 ///
-/// * In map keys and set items only new fields can get defaults. If two keys become one the load fails.
-///   Put `reset` on the whole map or set to discard it.
+/// * In map keys and set items only new fields can get defaults. Put `reset` on the whole map or set
+///   to discard it when a key no longer fits. If removing a field makes two keys identical,
+///   [`load`] fails even with `reset`.
 /// * Inside a secret you can only rename with `was` and change limits. Put `reset` on the whole secret.
 /// * Changing the name or [`VERSION`](crate::Encode::VERSION) of your own `impl Encode` makes it a different
 ///   type. You can remove or reset the field.
@@ -184,7 +193,6 @@ pub fn has_secret<T: Encode>() -> bool {
         return true;
     }
 
-    // `secret` can also be a field name.
     let shape = shape::<T>();
     let mut labels = shape
         .lines()

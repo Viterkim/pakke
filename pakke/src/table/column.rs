@@ -1,7 +1,8 @@
 use super::{
-    BASE, BLOCK, FIVE, Kind, Lane, Mode, PATCH, STEP, THREE, Unit, length,
+    APART, BASE, BLOCK, FIVE, Kind, Lane, Mode, PATCH, STEP, THREE, Unit, VARINTS, length,
     pack::{FIVES, THREES, load, read_raw, round},
     plan::MIN_PACK_ROWS,
+    varints,
 };
 use crate::{Encode, Fill, Guard, Number, PakError, PakReason, Reader, read_varint};
 use alloc::{boxed::Box, vec::Vec};
@@ -60,18 +61,15 @@ pub fn number_arrays<N: Number, const M: usize>(
 
 #[derive(Clone)]
 pub struct Column<'a> {
-    // Includes the bytes after this column so `load` can read 8 at a time.
+    // Keep the following bytes for bit columns so `load` can read 8 at a time.
     bytes: &'a [u8],
     pub kind: Kind,
     pub mode: Mode,
     pub width: u32,
     pub base: u64,
     pub step: u64,
-    // Some bit patterns of this width are invalid.
     check_range: bool,
-    // Largest allowed offset, or the largest value for steps and patches.
     max_offset: u64,
-    // Constant columns reuse the first block.
     pub done: bool,
     pub unit: usize,
     pub patches: Option<Box<Patches<'a>>>,
@@ -98,6 +96,7 @@ impl<'a> Column<'a> {
         let header = reader.byte()?;
         let (mut mode, width, has_base) = match header {
             0..BASE => (Mode::Bits, header, false),
+            VARINTS if kind.rows_size(rows).is_none() => (Mode::Varints, 0, false),
             BASE..STEP => (Mode::Bits, header - BASE, true),
             STEP..FIVE => (Mode::Steps, header - STEP, true),
             FIVE..THREE => (Mode::FIVE, 0, header != FIVE),
@@ -111,6 +110,7 @@ impl<'a> Column<'a> {
             Mode::Bits => width < lane_bits || width == lane_bits && !has_base,
             Mode::Steps | Mode::Patched { .. } => width < lane_bits,
             Mode::Digits { .. } => lane_bits == 8,
+            Mode::Varints => true,
         };
         if !fits || round(width) != width {
             return Err(PakError::invalid(
@@ -132,7 +132,7 @@ impl<'a> Column<'a> {
         let unused = 64 - lane_bits;
         let mut step = 0;
         match &mut mode {
-            Mode::Bits | Mode::Digits { .. } => {}
+            Mode::Bits | Mode::Digits { .. } | Mode::Varints => {}
             Mode::Steps => {
                 step = reader.signed()?;
                 if step << unused >> unused != step {
@@ -141,7 +141,7 @@ impl<'a> Column<'a> {
             }
             Mode::Patched { extra } => {
                 *extra = reader.byte()?;
-                if *extra >= 64 {
+                if *extra > APART {
                     return Err(PakError::invalid(
                         "a patch can't have this many bits",
                         Some((*extra).into()),
@@ -150,9 +150,23 @@ impl<'a> Column<'a> {
             }
         }
 
-        let bytes = reader.rest;
-        let size = mode.bytes(width, rows).ok_or(PakReason::Truncated)?;
-        let last = reader.take(size)?.last().copied().unwrap_or(0);
+        let size = match mode {
+            Mode::Varints => reader.length()?,
+            _ => mode.bytes(width, rows).ok_or(PakReason::Truncated)?,
+        };
+        let mut bytes = reader.rest;
+        let column = reader.take(size)?;
+        let last = column.last().copied().unwrap_or(0);
+        if mode == Mode::Varints {
+            let ends = column.iter().filter(|&&byte| byte < 0x80).count();
+            if ends != rows || last >= 0x80 {
+                return Err(PakError::invalid(
+                    "a column with more or fewer numbers than rows",
+                    Some(ends as u64),
+                ));
+            }
+            bytes = column;
+        }
         let (highest, spare) = match mode {
             Mode::Bits | Mode::Steps | Mode::Patched { .. } => {
                 let used = rows % 8 * width as usize % 8;
@@ -160,6 +174,7 @@ impl<'a> Column<'a> {
                 (u64::MAX.checked_shr(64 - width).unwrap_or(0), spare)
             }
             Mode::Digits { radix, .. } => (u64::from(radix) - 1, 0),
+            Mode::Varints => (0, 0),
         };
         if spare != 0 {
             return Err(PakError::invalid("unused bits aren't zero", None));
@@ -167,8 +182,7 @@ impl<'a> Column<'a> {
 
         let restricted = kind.span != u64::MAX >> unused;
         (self.max_offset, self.check_range) = match mode {
-            // Steps and patches wrap around to represent negative numbers.
-            Mode::Steps | Mode::Patched { .. } => (kind.span, restricted),
+            Mode::Steps | Mode::Patched { .. } | Mode::Varints => (kind.span, restricted),
             Mode::Bits if width == lane_bits => (kind.span, restricted),
             Mode::Bits | Mode::Digits { .. } => {
                 let max_offset = kind.span - base_offset;
@@ -278,6 +292,7 @@ impl<'a> Column<'a> {
                     patches.apply(values, self.width)?;
                 }
             }
+            Mode::Varints => varints::read(&mut self.bytes, self.kind.signed, values)?,
         }
 
         if !self.check_range {
@@ -285,7 +300,7 @@ impl<'a> Column<'a> {
         }
         let from = match self.mode {
             Mode::Bits | Mode::Digits { .. } => self.base,
-            Mode::Steps | Mode::Patched { .. } => 0,
+            Mode::Steps | Mode::Patched { .. } | Mode::Varints => 0,
         };
         let mut highest = L::ZERO;
         for value in values {
@@ -412,8 +427,9 @@ pub struct Patches<'a> {
 impl Patches<'_> {
     #[cfg(feature = "std")]
     pub fn count(&self) -> usize {
-        let remaining = self.bytes.iter().filter(|&&byte| byte < 0x80).count();
-        remaining + usize::from(self.row != usize::MAX)
+        let varints = self.bytes.iter().filter(|&&byte| byte < 0x80).count();
+        let each = if self.extra == APART { 2 } else { 1 };
+        varints / each + usize::from(self.row != usize::MAX)
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -443,9 +459,15 @@ impl Patches<'_> {
             return Ok(());
         }
 
-        let patch = read_varint(&mut self.bytes)?;
-        let skipped = usize::try_from(patch >> self.extra).unwrap_or(usize::MAX);
-        self.high_bits = (patch & !(u64::MAX << self.extra)) + 1;
+        let first = read_varint(&mut self.bytes)?;
+        let (skipped, more) = match self.extra {
+            APART => (first, read_varint(&mut self.bytes)?),
+            extra => (first >> extra, first & !(u64::MAX << extra)),
+        };
+        let skipped = usize::try_from(skipped).unwrap_or(usize::MAX);
+        self.high_bits = more
+            .checked_add(1)
+            .ok_or_else(|| PakError::invalid("number out of range", Some(more)))?;
         self.row = from.saturating_add(skipped);
 
         if self.row >= self.remaining_rows {

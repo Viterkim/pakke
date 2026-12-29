@@ -20,7 +20,7 @@ pub fn wire_shape(
         let fields = shape.active().map(|field| {
             let ty = field.wire();
             let name = field.label();
-            let limit = convert::limit(field.max_len.as_ref());
+            let limit = field.limit.optional(pakke);
 
             if field.secret() {
                 quote! {
@@ -37,7 +37,7 @@ pub fn wire_shape(
 
         quote!(#(#fields)*)
     };
-    let limits = options.max_len.iter().chain(&options.max_items);
+    let limits = options.limit.max_len.iter().chain(&options.max_items);
     let markers = unseen(generics, body, limits).into_iter();
     let markers = markers.map(|param| match param {
         GenericParam::Const(param) => param.ident.to_token_stream(),
@@ -113,13 +113,13 @@ pub fn old_names(body: &Body, options: &Options, pakke: &TokenStream) -> Option<
 pub fn limits(name: &Ident, body: &Body, hidden: bool, pakke: &TokenStream) -> TokenStream {
     let limits = |shape: &Shape| {
         let field_size = |field: &Member| {
-            let (ty, wire, max) = (&field.ty, field.wire(), field.max_len.as_ref());
+            let (ty, wire, limit) = (&field.ty, field.wire(), &field.limit);
             if whole::contains_self(wire, name) {
                 return quote!(#pakke::Most::UNLIMITED);
             }
             let limits = match field.send_as {
-                Some(_) => convert::limits_as(ty, wire, max, pakke),
-                None => convert::limits(ty, max, pakke),
+                Some(_) => convert::limits_as(ty, wire, limit, pakke),
+                None => limit.most(ty, pakke),
             };
             match field.secret() {
                 true => {

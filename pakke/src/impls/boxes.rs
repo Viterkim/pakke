@@ -1,5 +1,6 @@
 use crate::{
-    Encode, Failed, Most, Pak, PakError, Parts, Shape, Sink, Slots, Source, Walk, table::Group,
+    Encode, Failed, Held, Holds, MessageMax, Most, Pak, PakError, Part, Parts, Place, Shape, Sink,
+    Slots, Source, Walk, Weight, limits::part, table::Group,
 };
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc;
@@ -14,8 +15,28 @@ macro_rules! boxes {
             const INLINE: usize = shared_size::<T>(8);
             const MAX_BYTES: usize = T::MAX_BYTES;
             const MAX_ITEMS: usize = T::MAX_ITEMS;
-            const MOST: Most = T::MOST.with_memory(crate::slot::<T>()).inside();
+            const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+            const PLACE: Place = Place {
+                holds: Holds::Pointer,
+                parts: &[(Part::Inside, &T::PLACE)],
+            };
+            const HELD: Held = Held::pointer(crate::slot::<T>(), &[&T::HELD]);
             const SLOTS: Slots = Slots::GROUP;
+
+            #[inline]
+            fn weigh(&self, weight: &mut Weight) {
+                T::weigh(self, weight);
+            }
+
+            #[inline]
+            fn message_max(&self) -> MessageMax {
+                T::message_max(self)
+            }
+
+            #[inline]
+            fn message_max_in(bytes: &[u8]) -> MessageMax {
+                T::message_max_in(bytes)
+            }
 
             #[cfg(feature = "zeroize")]
             fn wipe(&mut self, secret: bool) {
@@ -41,7 +62,7 @@ macro_rules! boxes {
 
             #[inline]
             fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
-                sink.boxed::<T>(self)
+                part!(Self, T, Part::Inside, sink, sink.boxed::<T>(self))
             }
 
             encode_data!();
@@ -53,7 +74,7 @@ macro_rules! boxes {
 
             #[inline]
             fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
-                source.boxed().map(Self::new)
+                part!(Self, T, Part::Inside, source, source.boxed()).map(Self::new)
             }
 
             decode_data!();

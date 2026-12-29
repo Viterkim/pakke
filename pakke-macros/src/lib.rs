@@ -21,7 +21,10 @@ use syn::{DeriveInput, parse_macro_input};
 /// * `#[pak(as = String)]` writes with `Display` and reads with `FromStr`.
 /// * `#[pak(as = u32)]` uses `TryInto` and `TryFrom` (or `Into` and `From`). Pakke clones the field
 ///   unless it can convert a reference.
-/// * `#[pak(max_len = 32)]` limits a string to 32 bytes or a list to 32 items on encode and decode.
+/// * `#[pak(max_len = 32)]` limits a string to 32 bytes or a list to 32 items on encode and decode,
+///   including inside `Option`, `Result`, `Box`, `Rc` and `Arc`.
+/// * `#[pak(item(max_len = 32))]` on a `Vec<String>` limits each string to 32 bytes.
+///   You can nest `item`, `key`, `value`, `ok`, `err`, `some` and tuple indices like `1(max_len = 32)`.
 /// * `#[pak(check = validate)]` calls `.validate()` on encode and decode. An `Err` rejects the field.
 ///   For a free function use its path, like `rules::range`.
 /// * `#[pak(secret)]` hides the value in errors and `explain`. See [Secrets](#secrets).
@@ -54,23 +57,25 @@ use syn::{DeriveInput, parse_macro_input};
 /// * `#[pak(default = 80)]` or any expression in place of `80`, like `loudness()`.
 /// * `#[pak(reset)]` uses the default when the old value no longer fits or fails a `check` or `TryFrom`.
 ///   `default` alone only covers missing fields. For changes inside a secret or a map key put `reset`
-///   on the whole secret or map field.
+///   on the whole secret or map field. A collision between two keys still fails the load.
 ///
 /// # Secrets
 ///
 /// Enable the `zeroize` feature. Messages with secrets encode to `PakSecretBytes`.
 /// The bytes are still plaintext and your own `Debug` can print the password.
 ///
-/// Mark every field containing a secret with `#[pak(secret)]`, even a `Zeroizing<String>`, or it
-/// won't compile. On `login: Login` that only hides the secret fields in `Login`. To hide the whole
-/// thing mark `Login` itself. A type with `ZeroizeOnDrop` and only numbers and text needs the mark
-/// on the type.
+/// Put `#[pak(secret)]` on `password: Zeroizing<String>` or it won't compile. If the password is in
+/// `Login`, mark the `login: Login` field as well. This only hides the password. To hide the whole
+/// login put `#[pak(secret)]` on `Login` itself.
+///
+/// `ZeroizeOnDrop` alone won't hide anything. On a type with only numbers and text,
+/// mark the type or the secret fields.
 ///
 /// A secret field needs `Zeroize` unless its type is already a secret. With `as` the new type has to
 /// be secret, like `#[pak(secret, as = Zeroizing<String>)]`.
 ///
-/// Pakke hides error text from `check`, `TryFrom` and `FromStr` when the type contains a secret.
-/// It can't see what your own `Encode` or conversion writes. You can leak a password in the `u32`
+/// Pakke hides error text from `check`, `TryFrom` and `FromStr` on secrets.
+/// Watch out for your own `Encode` and conversions. You can leak a password in the `u32`
 /// you convert a `Login` to, or through `Display` with `#[pak(as = String)] password: T` in a `Login<Password>`.
 ///
 /// ## Where copies can stick around
@@ -79,7 +84,7 @@ use syn::{DeriveInput, parse_macro_input};
 /// with the exceptions below. Wipe the input bytes, the decoded value and any copies you make in
 /// `TryFrom` or `FromStr`, including the ones in your error.
 ///
-/// * A partial read in `load_file` if the IO fails, or an old buffer if it has to grow while reading a pipe.
+/// * The first bytes `load_file` reads before an IO error, or an old buffer if it grows while reading a pipe.
 /// * Map keys, set items and copies left behind when a `BTreeMap` grows.
 /// * Fields already read when decoding a generic struct or type alias fails.
 /// * The stack and unused space in a `PakError`.

@@ -1,7 +1,11 @@
 use crate::{
     Encode, Failed, Fill, Guard, Kind, Most, Number, Pak, PakError, Reader, Shape, Sink, Slots,
     Source, Walk, Writer, slot,
-    table::{BLOCK, What, byte_columns, read, write},
+    table::{
+        BLOCK, What, byte_columns,
+        plan::{Blocks, write_bits},
+        read, write,
+    },
 };
 use alloc::vec::Vec;
 use bytemuck::allocation::try_cast_vec;
@@ -73,7 +77,11 @@ macro_rules! number {
         }
 
         #[inline]
-        fn put_rows(values: &[Self], table: &mut write::Table, _: usize) -> Result<(), PakError> {
+        fn put_rows(
+            values: &[Self],
+            table: &mut write::Table,
+            _: write::At<'_>,
+        ) -> Result<(), PakError> {
             table.extend_numbers(values);
             Ok(())
         }
@@ -429,6 +437,14 @@ impl Encode for u8 {
     }
 }
 impl Pak for u8 {
+    #[inline]
+    fn get_shared<'a, S: Source<'a>, P: FromIterator<Self>>(
+        source: &mut S,
+    ) -> Result<Option<P>, Failed> {
+        let bytes = source.raw_bytes()?;
+        Ok(bytes.map(|bytes| bytes.iter().copied().collect()))
+    }
+
     number!(decode);
     number!(decode flat);
 
@@ -579,6 +595,8 @@ impl Encode for bool {
     leaf!("bool");
     number!(encode size 1);
     number!(encode arrays);
+
+    const BITS: bool = true;
 }
 impl Pak for bool {
     number!(decode);
@@ -590,6 +608,10 @@ impl Number for bool {
     const KIND: Kind = Kind {
         what: What::Bool,
         ..Kind::tag(2)
+    };
+    const LIST: Kind = Kind {
+        what: What::Bits,
+        ..Self::KIND
     };
     const ZERO: Self = false;
 
@@ -630,11 +652,19 @@ impl Number for bool {
             return;
         }
 
-        for values in values.chunks(8) {
-            let bits = values.iter().rev();
-            let byte = bits.fold(0, |byte, &value| byte << 1 | u8::from(value));
-            writer.bytes.push(byte);
-        }
+        let Some(lanes) = Self::lanes(values).filter(|_| values.len() >= BLOCK) else {
+            for values in values.chunks(8) {
+                let bits = values.iter().rev();
+                let byte = bits.fold(0, |byte, &value| byte << 1 | u8::from(value));
+                writer.bytes.push(byte);
+            }
+            return;
+        };
+
+        let (start, size) = (writer.bytes.len(), values.len().div_ceil(8));
+        writer.bytes.resize(start + size + 16, 0);
+        write_bits(&Blocks::list(lanes), 0, 1, &mut writer.bytes[start..]);
+        writer.bytes.truncate(start + size);
     }
 
     fn read_all(reader: &mut Reader<'_>, values: &mut [Self]) -> Result<(), Failed> {
@@ -723,7 +753,6 @@ fn invalid_zero() -> PakError {
     PakError::invalid("a NonZero can't be 0", Some(0))
 }
 
-// Zigzag before the split keeps the high half of small negative numbers zero.
 macro_rules! wide {
     ($($ty:ident, |$value:ident| $unsigned:expr, |$bits:ident| $back:expr);*) => { $(
         impl Encode for $ty {
@@ -732,15 +761,15 @@ macro_rules! wide {
             leaf!("{}", stringify!($ty));
 
             const INLINE: usize = 16;
-            const MOST: Most = Most {
-                columns: 2,
-                ..Most::number(19)
-            };
+            const MOST: Most = Most::number(19);
             const SLOTS: Slots = u64::SLOTS.times(2);
 
             fn columns(walk: &mut dyn Walk) {
                 walk.number(u64::KIND);
-                walk.number(u64::KIND);
+                walk.number(Kind {
+                    what: What::HighHalf,
+                    ..u64::KIND
+                });
             }
 
             #[cfg_attr(fast, inline(always))]
@@ -857,6 +886,9 @@ impl Encode for IpAddr {
 
     #[inline]
     fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
+        if sink.is_counted(const { Self::MOST.bytes }) {
+            return Ok(());
+        }
         match self {
             Self::V4(ip) => sink.variant::<2, 2>(0, 0, ip),
             Self::V6(ip) => sink.variant::<2, 2>(1, 1, ip),

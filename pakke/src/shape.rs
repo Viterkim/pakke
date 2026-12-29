@@ -1,4 +1,4 @@
-use super::{Encode, Pak, PakPath};
+use super::{Encode, Limits, Pak, PakPath, Part, Place};
 use alloc::{
     borrow::ToOwned,
     collections::{BTreeMap, BTreeSet},
@@ -15,19 +15,32 @@ use core::{
 // Keep format 0 through 0.0.x.
 pub const FORMAT: usize = 0;
 
-/// The types, fields and limits in [`save`](crate::save()), as text.
+/// Compare this when you connect. Two versions of pakke can agree on the [`shape`] and disagree
+/// on how to unpack a list, so the first line includes the version. Keep just the shape for files.
 ///
-/// You can compare shapes when you connect. `&str` and `String` match. Derived structs need the same
-/// name. For a handwritten `impl Encode` the shape includes the full module path and [`Encode::VERSION`],
-/// so moving the type changes its shape.
+/// A tuple like `(ToServer, ToClient)` is a list of messages, each with its own limits.
+pub fn protocol<T: Encode>() -> String {
+    format!("pakke {}\n{}", env!("CARGO_PKG_VERSION"), shape::<T>())
+}
+
+/// The types, fields and limits written by [`save`](crate::save()), as text.
+/// Use [`protocol`] to include the pakke version when you connect.
+///
+/// A tuple like `(ToServer, ToClient)` is a list of messages, each with its own limits. `&str` and `String` match.
+/// Derived structs need the same name. For a handwritten `impl Encode` the shape includes the full module path and
+/// [`Encode::VERSION`], so moving the type changes its shape.
 pub fn shape<T: Encode>() -> String {
+    text::<T>(true)
+}
+
+pub fn text<T: Encode>(is_cached: bool) -> String {
     let mut text = Text {
         lines: format!("format {FORMAT}\n"),
-        bytes: limit(T::MAX_BYTES),
-        items: limit(T::MAX_ITEMS),
+        is_cached,
         ..Text::default()
     };
 
+    text.root::<T>(Scope::Message);
     text.enter(T::name(), false, T::wire_shape);
     text.lines
 }
@@ -66,7 +79,6 @@ impl Names {
     }
 
     fn record_path(&mut self) {
-        // `Ok` and `Err` share a path.
         let path = PakPath::read(&self.path);
         if !self.paths.contains(&path) {
             self.paths.push(path);
@@ -84,6 +96,10 @@ impl Shape for Names {
             "HashMap" | "BTreeMap" => self.begin("map"),
             _ => {}
         }
+    }
+
+    fn pak_bytes<T: Encode>(&mut self) {
+        self.enter::<T>();
     }
 
     fn secret<T: Encode>(&mut self) {
@@ -119,7 +135,7 @@ impl Shape for Names {
         }
     }
 
-    fn field<T: Encode>(&mut self, name: &str, _: Option<usize>) {
+    fn field<T: Encode>(&mut self, name: &str, _: Option<&'static Limits>) {
         let end = self.path.len();
         self.path.push('.');
         self.path.push_str(name);
@@ -194,17 +210,14 @@ pub trait Shape {
     fn record(&mut self, kind: &str, name: &str, type_args: &[&dyn Display]);
     fn variant(&mut self, name: &str);
     fn end_variant(&mut self);
-    fn field<T: Encode>(&mut self, name: &str, max: Option<usize>);
+    fn field<T: Encode>(&mut self, name: &str, limits: Option<&'static Limits>);
 
-    fn option<T: Encode>(&mut self)
-    where
-        Self: Sized,
-    {
-        self.container(format_args!("Option"));
-        self.item::<T>("Some");
+    fn pak_bytes<T: Encode>(&mut self) {
+        self.container(format_args!("PakBytes"));
+        self.item::<u8>("item");
     }
 
-    fn limit(&mut self, _max: Option<usize>) {}
+    fn limit(&mut self, _: Option<&'static Limits>) {}
 
     fn alias<T: Encode>(&mut self)
     where
@@ -231,6 +244,18 @@ fn is_tuple_index(path: &str) -> bool {
     path.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+fn is_message(name: &str) -> bool {
+    is_tuple_index(name) || matches!(name, "Ok" | "Err")
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Scope {
+    #[default]
+    Field,
+    Message,
+    Packed,
+}
+
 pub trait Parts {
     fn part<T: Pak>(&mut self);
 }
@@ -238,20 +263,23 @@ pub trait Parts {
 struct Active {
     name: &'static str,
     open: bool,
-    // Only structs, enums and secrets can be recursion targets. `Vec<T>` and `Rc<[T]>` inside `T` need the same shape.
+    is_limited: bool,
     end: Option<usize>,
     type_args: String,
-    label: Option<usize>,
+    label: Option<Label>,
     signature_start: usize,
     ancestor: usize,
     types: Bits,
 }
 
-#[derive(Clone)]
-struct Like {
-    number: usize,
-    path: String,
+#[derive(Clone, Copy)]
+struct Label {
+    start: usize,
+    is_limited: bool,
 }
+
+// rustc can duplicate or merge functions. An address can speed up a lookup but it can't identify a type.
+type Described = (usize, &'static str, bool, bool, bool);
 
 #[derive(Clone, Default)]
 struct Bits {
@@ -292,24 +320,36 @@ impl Bits {
 struct Text {
     lines: String,
     path: String,
+    scope: Scope,
     active: Vec<Active>,
-    max_len: Option<usize>,
+    limits: Option<&'static Limits>,
+    place: Place,
     bytes: Option<usize>,
     items: Option<usize>,
     is_item: bool,
     is_alias: bool,
     signature: String,
-    known: BTreeMap<String, Like>,
+    known: BTreeMap<String, usize>,
+    paths: Vec<String>,
+    is_cached: bool,
     // Visiting every occurrence of a repeated nested type can take exponential time.
-    described: BTreeMap<(usize, bool), (Like, Bits)>,
+    described: BTreeMap<Described, (usize, Bits)>,
     numbers: BTreeMap<&'static str, usize>,
-    count: usize,
     roots: BTreeSet<String>,
 }
 impl Text {
+    fn root<T: Encode>(&mut self, scope: Scope) {
+        self.scope = scope;
+        self.place = T::PLACE;
+        self.bytes = limit(T::MAX_BYTES);
+        self.items = limit(T::MAX_ITEMS);
+    }
+
     fn enter(&mut self, name: &'static str, open: bool, describe: fn(&mut Self)) {
+        let is_limited = self.bytes.is_some() || self.items.is_some();
         let recursive = self.active.iter().enumerate().find_map(|(index, active)| {
-            let is_same = active.name == name && active.open == open;
+            let is_same =
+                active.name == name && active.open == open && (!is_limited || active.is_limited);
             active.end.filter(|_| is_same).map(|end| (index, end))
         });
         if let Some((index, end)) = recursive {
@@ -319,6 +359,8 @@ impl Text {
                 .filter(|active| active.end.is_some())
                 .count();
 
+            self.bytes = None;
+            self.items = None;
             self.write(format_args!("recursive {target}"));
             let _ = writeln!(self.signature, "recursive {depth}");
             if let Some(active) = self.active.last_mut() {
@@ -327,23 +369,30 @@ impl Text {
             return;
         }
 
-        let key = (describe as *const () as usize, open);
-        let named = !self.path.is_empty() && !is_tuple_index(&self.path);
-        if named
-            && self.max_len.is_none()
-            && !self.is_alias
+        let key = (
+            describe as *const () as usize,
+            name,
+            open,
+            self.is_item,
+            self.scope == Scope::Packed && is_limited,
+        );
+        let is_plain = self.limits.is_none() && !self.is_alias;
+        if self.is_cached
+            && is_plain
+            && self.scope != Scope::Message
             && let Some((like, types)) = self.described.get(&key)
         {
-            // A recursive path can point to a different parent here.
             let mut parents = self.active.iter().filter(|active| active.end.is_some());
             let references_parent = parents.any(|active| {
                 let number = self.numbers.get(active.name);
                 number.is_some_and(|&number| types.has(number))
             });
             if !references_parent {
+                self.bytes = None;
+                self.items = None;
                 self.is_item = false;
-                let _ = writeln!(self.lines, "{}: {LIKE}{}", self.path, like.path);
-                let _ = writeln!(self.signature, "#{}", like.number);
+                let _ = writeln!(self.lines, "{}: {LIKE}{}", self.path, self.paths[*like]);
+                let _ = writeln!(self.signature, "#{like}");
                 if let Some(parent) = self.active.last_mut() {
                     parent.types.add_all(types);
                 }
@@ -355,6 +404,7 @@ impl Text {
         self.active.push(Active {
             name,
             open,
+            is_limited,
             end: None,
             type_args: String::new(),
             label: None,
@@ -380,6 +430,7 @@ impl Text {
         if let Some((label, end)) = completed.label.zip(completed.end)
             && completed.ancestor == index
             && let Some(like) = self.deduplicate(completed.signature_start, label, end)
+            && is_plain
         {
             self.described.insert(key, (like, completed.types.clone()));
         }
@@ -389,28 +440,29 @@ impl Text {
         }
     }
 
-    fn deduplicate(&mut self, start: usize, label: usize, end: usize) -> Option<Like> {
+    fn deduplicate(&mut self, start: usize, label: Label, end: usize) -> Option<usize> {
         self.signature[start..].lines().nth(3)?;
 
+        let path = &self.path[..end];
         let like = match self.known.get(&self.signature[start..]) {
-            Some(like) => {
-                self.lines.truncate(label);
-                let _ = writeln!(self.lines, "{LIKE}{}", like.path);
-                like.clone()
+            Some(&like) if label.is_limited => {
+                self.paths[like].replace_range(.., path);
+                like
+            }
+            Some(&like) => {
+                self.lines.truncate(label.start);
+                let _ = writeln!(self.lines, "{LIKE}{}", self.paths[like]);
+                like
             }
             None => {
-                self.count += 1;
-                let like = Like {
-                    number: self.count,
-                    path: self.path[..end].to_owned(),
-                };
-                self.known
-                    .insert(self.signature[start..].to_owned(), like.clone());
+                let like = self.paths.len();
+                self.paths.push(path.to_owned());
+                self.known.insert(self.signature[start..].to_owned(), like);
                 like
             }
         };
         self.signature.truncate(start);
-        let _ = writeln!(self.signature, "#{}", like.number);
+        let _ = writeln!(self.signature, "#{like}");
         Some(like)
     }
 
@@ -426,13 +478,16 @@ impl Text {
         self.path.truncate(end);
     }
 
-    fn line(&mut self, label: Arguments<'_>) -> usize {
-        let start = self.write(label);
-        self.signature.push_str(&self.lines[start..]);
-        start
+    fn line(&mut self, label: Arguments<'_>) -> Label {
+        let is_limited =
+            self.scope == Scope::Message && (self.bytes.is_some() || self.items.is_some());
+        let (start, end) = self.write(label);
+        self.signature.push_str(&self.lines[start..end]);
+        self.signature.push('\n');
+        Label { start, is_limited }
     }
 
-    fn write(&mut self, label: Arguments<'_>) -> usize {
+    fn write(&mut self, label: Arguments<'_>) -> (usize, usize) {
         if !self.path.is_empty() {
             self.lines.push_str(&self.path);
             self.lines.push_str(": ");
@@ -449,17 +504,23 @@ impl Text {
             self.lines.replace_range(start.., name);
         }
 
-        for max in [self.max_len.take(), self.bytes.take()]
-            .into_iter()
-            .flatten()
-        {
+        let limits = self.limits.filter(|_| self.place.has_length());
+        if let Some(max) = limits.and_then(|limits| limit(limits.max_len)) {
+            let _ = write!(self.lines, "{MAX_LEN}{max}");
+        }
+
+        let mut end = self.lines.len();
+        if let Some(max) = self.bytes.take() {
             let _ = write!(self.lines, "{MAX_LEN}{max}");
         }
         if let Some(max) = self.items.take() {
             let _ = write!(self.lines, "{MAX_ITEMS}{max}");
         }
+        if self.scope == Scope::Packed {
+            end = self.lines.len();
+        }
         self.lines.push('\n');
-        first
+        (first, end)
     }
 }
 impl Shape for Text {
@@ -476,9 +537,19 @@ impl Shape for Text {
         self.line(name);
     }
 
+    fn pak_bytes<T: Encode>(&mut self) {
+        self.line(format_args!("PakBytes"));
+        let outer = (self.limits.take(), self.place, self.scope);
+
+        self.root::<T>(Scope::Packed);
+        self.inside("message", T::name(), false, T::wire_shape);
+        (self.limits, self.place, self.scope) = outer;
+    }
+
     fn secret<T: Encode>(&mut self) {
-        let max = self.max_len.take();
         self.line(format_args!("secret"));
+        self.scope = Scope::Field;
+        self.place = T::PLACE.opened();
 
         if T::SECRET
             && let Some(active) = self.active.last_mut()
@@ -487,28 +558,30 @@ impl Shape for Text {
             let end = self.path.len();
             active.end = (end > 0).then_some(end);
         }
-        self.max_len = max;
         self.inside("value", T::name(), T::SECRET, T::open_shape);
     }
 
     fn item<T: Encode>(&mut self, name: &str) {
         self.is_item = name == "item";
-        self.field::<T>(name, None);
+        let (limits, place) = (self.limits, self.place);
+        let part = match place.is_pointer() {
+            true => Some(Part::Inside),
+            false => Part::of_shape(name),
+        };
+        let inside = limits
+            .zip(part)
+            .and_then(|(limits, part)| limits.inside::<T>(part));
+
+        self.field::<T>(name, inside);
     }
 
-    fn option<T: Encode>(&mut self) {
-        let max = self.max_len.take();
-        self.line(format_args!("Option"));
-        self.field::<T>("Some", max);
+    fn limit(&mut self, limits: Option<&'static Limits>) {
+        self.limits = limits;
     }
 
-    fn limit(&mut self, max: Option<usize>) {
-        self.max_len = [self.max_len, max].into_iter().flatten().min();
-    }
-
-    // Numbers sent through `as` skip bulk packing.
     fn alias<T: Encode>(&mut self) {
         self.is_alias = self.is_item && T::BULK;
+        self.place = T::PLACE;
         T::wire_shape(self);
     }
 
@@ -524,11 +597,11 @@ impl Shape for Text {
             false => self.line(format_args!("{kind} {name}<{type_args}>")),
         };
 
+        self.scope = Scope::Field;
         let name = name.rsplit(':').next().unwrap_or(name);
         if is_tuple_index(&self.path) {
             self.path.clear();
             self.path.push_str(name);
-            // Cached paths refer to a different type with the same name.
             if !self.roots.insert(self.path.clone()) {
                 self.known.clear();
                 self.described.clear();
@@ -541,7 +614,6 @@ impl Shape for Text {
         }
     }
 
-    // The derive can miss `T` when `PhantomData<T>` has a type alias.
     fn phantom<T: ?Sized>(&mut self) {
         let marker = marker::<T>();
         let parent = self.active.iter().rev().nth(1);
@@ -569,8 +641,16 @@ impl Shape for Text {
         }
     }
 
-    fn field<T: Encode>(&mut self, name: &str, max: Option<usize>) {
-        self.max_len = max;
+    fn field<T: Encode>(&mut self, name: &str, limits: Option<&'static Limits>) {
+        let outer = (self.limits, self.place, self.scope);
+        self.limits = limits;
+        if self.scope != Scope::Field && is_message(name) {
+            self.root::<T>(self.scope);
+        } else {
+            self.place = T::PLACE;
+            self.scope = Scope::Field;
+        }
         self.inside(name, T::name(), false, T::wire_shape);
+        (self.limits, self.place, self.scope) = outer;
     }
 }

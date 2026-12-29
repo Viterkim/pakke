@@ -3,12 +3,14 @@ mod convert;
 mod generate;
 mod impls;
 mod layout;
+mod limit;
 mod parse;
 mod remote;
 mod sent;
 mod whole;
 
 pub use generate::expand;
+use limit::Limit;
 use syn::{Expr, Ident, LitStr, Path, Type, WherePredicate};
 
 const GUARDS: bool = cfg!(feature = "zeroize");
@@ -22,7 +24,7 @@ pub struct Options {
     pub was: Vec<LitStr>,
     pub send_as: Option<Box<Type>>,
     pub remote: Option<Path>,
-    pub max_len: Option<Expr>,
+    pub limit: Limit,
     pub max_items: Option<Expr>,
     pub check: Option<Path>,
 }
@@ -46,7 +48,7 @@ pub struct Member {
     pub send_as: Option<Box<Type>>,
     pub skip: bool,
     pub marked: bool,
-    pub max_len: Option<Expr>,
+    pub limit: Limit,
     pub check: Option<Path>,
     pub missing: Option<Missing>,
     pub reset: bool,

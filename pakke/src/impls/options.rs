@@ -1,7 +1,7 @@
 use crate::{
-    Encode, Failed, Guard, Held, MaxLen, Most, Pak, PakError, Parts, Shape, Sink, Slots, Source,
-    TABLE_STACK, Walk, aggregate_size, alignment, sealed::Sealed, stack_size, struct_size,
-    table::write, variant_stack,
+    Encode, Failed, Guard, Held, Holds, MessageMax, Most, Pak, PakError, Part, Parts, Place, Shape,
+    Sink, Slots, Source, TABLE_STACK, Walk, Weight, aggregate_size, alignment, limits::part,
+    stack_size, struct_size, table::write, variant_stack,
 };
 use alloc::vec::Vec;
 use core::convert::Infallible;
@@ -15,7 +15,12 @@ impl<T: Encode> Encode for Option<T> {
     const SLOTS: Slots = Slots::variants(2, 1);
     const MAX_BYTES: usize = T::MAX_BYTES.saturating_add(1);
     const MAX_ITEMS: usize = T::MAX_ITEMS;
-    const MOST: Most = T::MOST.optional();
+    const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+    const PLACE: Place = Place {
+        holds: Holds::Variants,
+        parts: &[(Part::Some, &T::PLACE)],
+    };
+    const HELD: Held = Held::parts(&[&T::HELD]);
     const BORROWS: bool = T::BORROWS;
     const ALIGN: usize = alignment::<Self>(&[T::ALIGN]);
 
@@ -26,8 +31,32 @@ impl<T: Encode> Encode for Option<T> {
         }
     }
 
+    #[inline]
+    fn weigh(&self, weight: &mut Weight) {
+        if let Some(value) = self {
+            value.weigh(weight);
+        }
+    }
+
+    #[inline]
+    fn message_max(&self) -> MessageMax {
+        match self {
+            Some(value) => value.message_max().tagged(),
+            None => MessageMax::NONE,
+        }
+    }
+
+    #[inline]
+    fn message_max_in(bytes: &[u8]) -> MessageMax {
+        match bytes {
+            [1, value @ ..] => T::message_max_in(value).tagged(),
+            _ => MessageMax::NONE,
+        }
+    }
+
     fn wire_shape(shape: &mut impl Shape) {
-        shape.option::<T>();
+        shape.container(format_args!("Option"));
+        shape.item::<T>("Some");
     }
 
     #[cfg(feature = "zeroize")]
@@ -50,7 +79,9 @@ impl<T: Encode> Encode for Option<T> {
                 sink.tag::<2, 1>(0);
                 Ok(())
             }
-            Some(value) => sink.variant::<2, 1>(1, 0, value),
+            Some(value) => {
+                part!(Self, T, Part::Some, sink, sink.variant::<2, 1>(1, 0, value))
+            }
         }
     }
 
@@ -65,7 +96,7 @@ impl<T: Pak> Pak for Option<T> {
     fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
         match source.tag::<2, 1>()? {
             0 => Ok(None),
-            1 => source.variant(0).map(Some),
+            1 => part!(Self, T, Part::Some, source, source.variant(0)).map(Some),
             tag => Err(source.fail(invalid_option_tag(tag))),
         }
     }
@@ -76,14 +107,6 @@ impl<T: Pak> Pak for Option<T> {
 #[cold]
 fn invalid_option_tag(tag: usize) -> PakError {
     PakError::invalid("an Option starts with 0 or 1", Some(tag as u64))
-}
-
-impl<T: Sealed> Sealed for Option<T> {}
-impl<T: MaxLen> MaxLen for Option<T> {
-    const HELD: Held = Held {
-        options: T::HELD.options + 1,
-        ..T::HELD
-    };
 }
 
 impl<T: Encode, E: Encode> Encode for Result<T, E> {
@@ -97,9 +120,44 @@ impl<T: Encode, E: Encode> Encode for Result<T, E> {
         &[T::STACK, E::STACK],
     );
     const SLOTS: Slots = Slots::variants(2, 2);
-    const MOST: Most = Most::variants([T::MOST, E::MOST]).inside();
+    const MAX_BYTES: usize = MessageMax::of::<T>()
+        .or(MessageMax::of::<E>())
+        .tagged()
+        .bytes;
+    const MAX_ITEMS: usize = MessageMax::of::<T>().or(MessageMax::of::<E>()).items;
+    const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+    const PLACE: Place = Place {
+        holds: Holds::Variants,
+        parts: &[(Part::Ok, &T::PLACE), (Part::Err, &E::PLACE)],
+    };
+    const HELD: Held = Held::parts(&[&T::HELD, &E::HELD]);
     const BORROWS: bool = T::BORROWS || E::BORROWS;
     const ALIGN: usize = alignment::<Self>(&[T::ALIGN, E::ALIGN]);
+
+    #[inline]
+    fn weigh(&self, weight: &mut Weight) {
+        match self {
+            Ok(value) => value.weigh(weight),
+            Err(error) => error.weigh(weight),
+        }
+    }
+
+    #[inline]
+    fn message_max(&self) -> MessageMax {
+        match self {
+            Ok(value) => value.message_max().tagged(),
+            Err(error) => error.message_max().tagged(),
+        }
+    }
+
+    #[inline]
+    fn message_max_in(bytes: &[u8]) -> MessageMax {
+        match bytes {
+            [0, value @ ..] => T::message_max_in(value).tagged(),
+            [1, error @ ..] => E::message_max_in(error).tagged(),
+            _ => MessageMax::of::<Self>(),
+        }
+    }
 
     #[cfg(feature = "zeroize")]
     fn wipe(&mut self, secret: bool) {
@@ -129,8 +187,12 @@ impl<T: Encode, E: Encode> Encode for Result<T, E> {
     #[cfg_attr(fast, inline(always))]
     fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
         match self {
-            Ok(value) => sink.variant::<2, 2>(0, 0, value),
-            Err(error) => sink.variant::<2, 2>(1, 1, error),
+            Ok(value) => {
+                part!(Self, T, Part::Ok, sink, sink.variant::<2, 2>(0, 0, value))
+            }
+            Err(error) => {
+                part!(Self, E, Part::Err, sink, sink.variant::<2, 2>(1, 1, error))
+            }
         }
     }
 
@@ -145,8 +207,8 @@ impl<T: Pak, E: Pak> Pak for Result<T, E> {
     #[cfg_attr(fast, inline(always))]
     fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
         match source.tag::<2, 2>()? {
-            0 => source.variant(0).map(Ok),
-            1 => source.variant(1).map(Err),
+            0 => part!(Self, T, Part::Ok, source, source.variant(0)).map(Ok),
+            1 => part!(Self, E, Part::Err, source, source.variant(1)).map(Err),
             tag => Err(source.fail(PakError::invalid(
                 "a Result starts with 0 or 1",
                 Some(tag as u64),
@@ -225,7 +287,17 @@ macro_rules! tuple {
             const INLINE: usize = struct_size::<Self>(&[$($ty::INLINE),+]);
             const STACK: usize = stack_size(Self::INLINE, &[$($ty::STACK),+]);
             const SLOTS: Slots = Slots::sum(&[$($ty::SLOTS),+]);
-            const MOST: Most = Most::fields([$($ty::MOST),+]);
+            const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+            const PLACE: Place = Place {
+                holds: Holds::Fields,
+                parts: &[$((Part::Index($index), &$ty::PLACE)),+],
+            };
+            const HELD: Held = Held::parts(&[$(&$ty::HELD),+]);
+
+            #[inline]
+            fn weigh(&self, weight: &mut Weight) {
+                $(self.$index.weigh(weight);)+
+            }
             const BORROWS: bool = $($ty::BORROWS)||+;
             const ALIGN: usize = alignment::<Self>(&[$($ty::ALIGN),+]);
 
@@ -254,7 +326,8 @@ macro_rules! tuple {
             #[cfg_attr(fast, inline(always))]
             fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
                 $(
-                    if let Err(error) = self.$index.put_in(sink) {
+                    let put = part!(Self, $ty, Part::Index($index), sink, self.$index.put_in(sink));
+                    if let Err(error) = put {
                         return Err(error.in_field("tuple", stringify!($index)));
                     }
                 )+
@@ -291,7 +364,8 @@ macro_rules! tuple {
             fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
                 $(let mut $ty;)+
                 let guards = ($({
-                    $ty = match $ty::get_from(source) {
+                    let got = part!(Self, $ty, Part::Index($index), source, $ty::get_from(source));
+                    $ty = match got {
                         Ok(value) => value,
                         Err(_) => return Err(source.blame("tuple", stringify!($index))),
                     };

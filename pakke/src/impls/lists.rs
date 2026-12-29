@@ -1,10 +1,8 @@
 use super::boxes::shared_size;
-#[cfg(feature = "arrayvec")]
-use crate::get_max;
 use crate::{
-    Encode, Failed, Fill, Guard, Held, MaxLen, Most, Pak, PakError, PakReason, Parts, Reader,
-    Shape, Sink, Slots, Source, TABLE_STACK, Walk, Writer,
-    sealed::Sealed,
+    Encode, Failed, Fill, Guard, Held, Holds, Most, Pak, PakError, PakReason, Part, Parts, Place,
+    Reader, Shape, Sink, Slots, Source, TABLE_STACK, Walk, Weight, Writer,
+    limits::part,
     slot, stack_size,
     table::{CHUNK, Group, array_columns, read, write},
     types::Budget,
@@ -58,6 +56,7 @@ impl<T> Fill<T> for Vec<T> {
 }
 impl<T, const N: usize> Fill<T> for ArrayVec<T, N> {
     const LIST: bool = true;
+    const ROOM: usize = N;
 
     #[cfg_attr(fast, inline(always))]
     fn reserve(&mut self, count: usize) -> Result<(), PakError> {
@@ -122,6 +121,12 @@ pub fn array<T: Pak, const N: usize>(
 }
 
 macro_rules! list {
+    (@room) => {
+        usize::MAX
+    };
+    (@room $n:ident) => {
+        $n
+    };
     (
         $ty:ty, $label:literal, $inline:expr; $(const $n:ident;)? $(where $bound:ident;)?
         put |$value:ident, $sink:ident| $put:expr,
@@ -136,7 +141,19 @@ macro_rules! list {
             const SHOWS: bool = T::SHOWS;
             const INLINE: usize = $inline;
             const SLOTS: Slots = Slots::LIST;
-            const MOST: Most = Most::sent_list::<T>(T::MOST, Self::HELD.room, 0);
+            const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+            const PLACE: Place = Place {
+                holds: Holds::List {
+                    room: list!(@room $($n)?),
+                },
+                parts: &[(Part::Item, &T::PLACE)],
+            };
+            const HELD: Held = Held::list::<T>(slot::<T>(), &[&T::HELD]);
+
+            #[inline]
+            fn weigh(&self, weight: &mut Weight) {
+                weight.list::<T>(self.iter(), self.len());
+            }
 
             #[cfg(feature = "zeroize")]
             fn wipe(&mut self, $secret: bool) {
@@ -182,13 +199,6 @@ macro_rules! list {
 
             decode_data!();
         }
-        impl<T $(: $bound)? $(, const $n: usize)?> Sealed for $ty {}
-        impl<T: Encode $(+ $bound)? $(, const $n: usize)?> MaxLen for $ty {
-            const HELD: Held = Held {
-                $(room: $n,)?
-                ..Held::list(T::MOST, slot::<T>())
-            };
-        }
     };
 }
 macro_rules! shared_list {
@@ -197,6 +207,10 @@ macro_rules! shared_list {
             $ptr<[T]>, $label, shared_size::<T>(16);
             put |values, sink| sink.list::<T>(values, const { slot::<T>() }),
             get |source| {
+                if let Some(shared) = T::get_shared(source)? {
+                    return Ok(shared);
+                }
+
                 let mut values = Vec::<T>::get_from(source)?;
                 let guard = Guard::new(&mut values, Encode::wipe, source.is_secret());
                 source.charge(guard.len().saturating_mul(const { slot::<T>() }))?;
@@ -285,9 +299,7 @@ list!(
     get |source| {
         let mut values = Self::new();
         let mut guard = Guard::new(&mut values, Encode::wipe, source.is_secret());
-        get_max::<Self, _, _>(source, N, |source| {
-            source.fill(&mut *guard, const { slot::<T>() })
-        })?;
+        source.fill(&mut *guard, const { slot::<T>() })?;
 
         guard.disarm();
         Ok(values)
@@ -310,7 +322,17 @@ impl<T: Encode, const N: usize> Encode for [T; N] {
     };
     const STACK: usize = stack_size(Self::INLINE.saturating_add(TABLE_STACK), &[T::STACK]);
     const SLOTS: Slots = Slots::array::<T>(N);
-    const MOST: Most = T::MOST.array(N);
+    const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+    const PLACE: Place = Place {
+        holds: Holds::Array(N),
+        parts: &[(Part::Item, &T::PLACE)],
+    };
+    const HELD: Held = Held::parts(&[&T::HELD]);
+
+    #[inline]
+    fn weigh(&self, weight: &mut Weight) {
+        T::weigh_all(self.iter(), weight);
+    }
     const ITEMS: Slots = if Self::FLAT {
         Slots::GROUP
     } else {
@@ -370,22 +392,26 @@ impl<T: Encode, const N: usize> Encode for [T; N] {
 
     #[cfg_attr(fast, inline(always))]
     fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
-        T::put_array(self, sink)
+        part!(Self, T, Part::Item, sink, T::put_array(self, sink))
     }
 
     #[inline]
-    fn put_rows(values: &[Self], table: &mut write::Table, depth: usize) -> Result<(), PakError> {
+    fn put_rows(
+        values: &[Self],
+        table: &mut write::Table,
+        at: write::At<'_>,
+    ) -> Result<(), PakError> {
         if const { Self::FLAT } {
-            return T::put_rows(values.as_flattened(), table.flat(values.len()), depth);
+            return T::put_rows(values.as_flattened(), table.flat(values.len(), at)?, at);
         }
-        table.extend(values, depth)
+        table.extend(values, at)
     }
 
     fn put_list(values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
         if const { Self::FLAT } {
             return T::put_flat(values.len(), values.as_flattened(), writer);
         }
-        writer.rows(values)
+        writer.put_rows(values)
     }
 
     fn put_flat(rows: usize, values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
@@ -401,7 +427,7 @@ impl<T: Pak, const N: usize> Pak for [T; N] {
 
     #[cfg_attr(fast, inline(always))]
     fn get_from<'a, S: Source<'a>>(source: &mut S) -> Result<Self, Failed> {
-        T::get_array(source)
+        part!(Self, T, Part::Item, source, T::get_array(source))
     }
 
     #[inline]

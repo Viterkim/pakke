@@ -31,12 +31,12 @@ pub enum PakChangeKind {
     Reset,
 }
 
-/// Path to a field or variant, like `Save.theme::Neon`. Lists and `Option`s add nothing, so every
-/// title in `Save.notes` gets `Save.notes.title`. After 10,000 paths pakke can start at a nested type
-/// like `Note.title`.
+/// Path to a field or variant, like `Save.theme::Neon`. Lists and `Option`s add nothing, so all
+/// the titles in `Save.notes` share the path `Save.notes.title`. After 10,000 paths pakke can
+/// start at a nested type like `Note.title`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PakPath {
-    /// The outermost type with a name.
+    /// The name you passed to `old_shape`, or the first named type in the path.
     pub ty: String,
     pub steps: Vec<PakStep>,
 }

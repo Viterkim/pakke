@@ -346,7 +346,6 @@ impl Planner<'_> {
         let (path, link, fix) = (owner.path.clone(), owner.link, owner.fix);
         let mut was = written(self.old, owner.old);
         let mut now = written(self.new, owner.new);
-        // A struct and an enum can have the same name.
         if was == now {
             was = self.old[pair.old].label.to_owned();
             now = pair.new.map_or(now, |new| self.new[new].label.to_owned());

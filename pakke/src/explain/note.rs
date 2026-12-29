@@ -1,5 +1,8 @@
 use crate::{
-    Encode, Entry, Number, PakError, Sink, Slots, Writer, deeper, encode::encode_through, levels,
+    Encode, Entry, Limited, Limits, Number, PakError, Sink, Slots, Writer, deeper,
+    encode::{Packing, encode_through},
+    levels,
+    limits::part_of_rows,
     slot,
 };
 use std::ops::Range;
@@ -9,7 +12,7 @@ pub type SecretRanges = Vec<Range<usize>>;
 #[track_caller]
 pub fn encode<T: Encode>(value: &T) -> Result<(Vec<u8>, SecretRanges), (PakError, String)> {
     let mut ranges = SecretRanges::default();
-    let bytes = encode_through::<T>(|writer| {
+    let bytes = encode_through::<T>(value.message_max(), |writer| {
         #[cfg(feature = "zeroize")]
         {
             writer.bytes.places = Some(Default::default());
@@ -53,6 +56,14 @@ impl SecretTracker<'_> {
         Ok(())
     }
 
+    #[inline]
+    fn rows<Row: Encode>(
+        &mut self,
+        put: impl FnOnce(&mut Self) -> Result<(), PakError>,
+    ) -> Result<(), PakError> {
+        part_of_rows!(Row, self, self.deeper::<Row>(put))
+    }
+
     fn deeper<T: Encode>(
         &mut self,
         put: impl FnOnce(&mut Self) -> Result<(), PakError>,
@@ -65,12 +76,13 @@ impl SecretTracker<'_> {
         result
     }
 }
+impl Limited for SecretTracker<'_> {
+    fn limits(&mut self) -> &mut Option<&'static Limits> {
+        &mut self.writer.limits
+    }
+}
 impl Sink for SecretTracker<'_> {
     type Outer = ();
-
-    fn max(&mut self) -> &mut usize {
-        &mut self.writer.max_len
-    }
 
     fn sized(
         &mut self,
@@ -109,38 +121,43 @@ impl Sink for SecretTracker<'_> {
 
     fn leave(&mut self, (): ()) {}
 
-    fn text(&mut self, text: &str) -> Result<(), PakError> {
-        self.writer.text(text)
+    fn text(&mut self, text: &str, room: usize) -> Result<(), PakError> {
+        self.writer.text(text, room)
     }
 
     fn list<T: Encode>(&mut self, values: &[T], item: usize) -> Result<(), PakError> {
         let bulk = T::BULK || T::FLAT || T::SLOTS.only_numbers();
-        if bulk || values.is_empty() || self.writer.packs::<T>(values.len()) {
+        let packing = self.writer.packing(values);
+        if bulk || values.is_empty() || packing == Packing::Table {
             return self.record(|writer| writer.list(values, item));
         }
 
         self.check_max(values.len(), "values")?;
         self.writer.items += values.len() as u64;
         self.charge(item.saturating_mul(values.len()));
-        self.deeper::<T>(|tracker| {
+        self.rows::<T>(|tracker| {
             tracker.writer.count(values.len(), false)?;
-            values.iter().try_for_each(|value| value.put_in(tracker))
+            tracker.writer.has_few_items |= packing == Packing::FewItems;
+            let put = values.iter().try_for_each(|value| value.put_in(tracker));
+            tracker.writer.has_few_items &= packing != Packing::FewItems;
+            put
         })
     }
 
     fn entries<E: Entry>(
         &mut self,
         count: usize,
-        mut entries: impl Iterator<Item = E>,
+        mut entries: impl Iterator<Item = E> + Clone,
         item: usize,
     ) -> Result<(), PakError> {
         if count == 0 || self.writer.packs::<E::Row>(count) {
             return self.record(|writer| writer.entries(count, entries, item));
         }
 
+        self.check_max(count, "values")?;
         self.writer.items += count as u64;
         self.charge(item.saturating_mul(count));
-        self.deeper::<E::Row>(|tracker| {
+        self.rows::<E::Row>(|tracker| {
             tracker.writer.count(count, false)?;
             entries.try_for_each(|entry| entry.put_entry(tracker))
         })

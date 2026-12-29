@@ -151,7 +151,6 @@ impl Trace<'_> {
         let end = start + self.bytes.len();
 
         for secret in secrets {
-            // A handwritten decoder may have copied the secret to another buffer.
             if secret.start < start || secret.end > end {
                 self.hide(place.clone());
             } else if !secret.is_empty() {
@@ -194,6 +193,7 @@ impl Trace<'_> {
             PakReason::MaxLen { max, unit, .. } => format!("too many {unit}, max {max}"),
             PakReason::NotSaved { .. } => "not a file from save".into(),
             PakReason::TooDeep { .. }
+            | PakReason::MessageTooLong { .. }
             | PakReason::TooMuchMemory { .. }
             | PakReason::Allocation { .. }
             | PakReason::UnsaidSecret { .. }
@@ -334,7 +334,6 @@ impl Trace<'_> {
             each(self, index)?;
             index += 1;
 
-            // An empty struct uses no bytes, so we can jump straight to the last two rows.
             if index > 8 && self.reader.position() == start {
                 index = index.max(count - 2);
             }

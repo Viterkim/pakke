@@ -1,8 +1,10 @@
 use super::{
-    CALL_MEMORY, Encode, Failed, Fill, Guard, ITEMS, Number, PADDING, Pak, PakError, PakReason,
-    Reader, Slots, Source, WHOLE, deeper, levels, memory_budget, own_levels, slot,
+    CALL_MEMORY, Encode, Failed, Fill, Guard, ITEMS, Limited, Limits, MessageMax, Number, PADDING,
+    Pak, PakError, PakReason, Reader, Slots, Source, deeper, levels,
+    limits::part_of_rows,
+    memory_budget, own_levels, slot,
     table::{
-        Columns,
+        BLOCK, Columns,
         column::{fill_numbers, number_arrays, numbers},
         read::Table,
     },
@@ -131,9 +133,7 @@ impl Budget {
             depth: self.depth.get(),
             items: self.items.replace(u64::MAX),
             max_items: self.max_items.replace(u64::MAX),
-            // A nested message can be untrusted even inside `same_program::decode`.
             trusted: self.trusted.replace(self.trust_next.replace(false)),
-            // A destructor can call `decode` while we're returning the outer error.
             error: self.error.take(),
         };
 
@@ -167,13 +167,16 @@ impl Budget {
     #[inline]
     pub fn decode<T: Pak>(&self, bytes: &[u8], limit: u64) -> Result<T, PakError> {
         let _restore = self.start(limit, const { own_levels::<T>() })?;
-        self.limited::<T, _>(bytes.len(), || self.read_all(bytes))
+        self.limited(bytes.len(), T::message_max_in(bytes), || {
+            self.read_all(bytes)
+        })
     }
 
     #[inline]
-    pub fn limited<T: Pak, R>(
+    pub fn limited<R>(
         &self,
         length: usize,
+        max: MessageMax,
         read: impl FnOnce() -> Result<R, PakError>,
     ) -> Result<R, PakError> {
         struct ResetItems<'a>(&'a Budget);
@@ -184,23 +187,20 @@ impl Budget {
             }
         }
 
-        if const { T::MAX_BYTES < usize::MAX } {
-            self.within(length, T::MAX_BYTES, WHOLE)?;
-        }
-        if const { T::MAX_ITEMS == usize::MAX } {
-            return read();
-        }
+        self.whole(length, max.bytes)?;
 
-        let _reset = ResetItems(self);
-        self.items.set(T::MAX_ITEMS as u64);
-        self.max_items.set(T::MAX_ITEMS as u64);
+        // Calling `read` in both branches makes the reader spill out of registers.
+        let _reset = (max.items < usize::MAX).then(|| {
+            self.items.set(max.items as u64);
+            self.max_items.set(max.items as u64);
+            ResetItems(self)
+        });
         read()
     }
 
     pub fn decode_converted<T: Pak>(&self, bytes: &[u8], limit: u64) -> Result<T, PakError> {
         let _restore = self.start(limit, const { own_levels::<T>() })?;
-        // Conversion unpacks tables. We already checked `max_len` on the original bytes.
-        self.limited::<T, _>(0, || self.read_all(bytes))
+        self.limited(0, T::message_max_in(bytes), || self.read_all(bytes))
     }
 
     #[inline]
@@ -211,7 +211,7 @@ impl Budget {
             budget: self,
             depth: self.depth.get(),
             secret: self.secret.get(),
-            max_len: usize::MAX,
+            limits: None,
         };
 
         let mut value = match T::get_from(&mut reader) {
@@ -270,6 +270,14 @@ impl Budget {
     }
 
     #[inline]
+    pub fn whole(&self, bytes: usize, max: usize) -> Result<(), PakError> {
+        if bytes > max && !self.trusted.get() {
+            return Err(PakReason::MessageTooLong { max }.into());
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub fn count_items(&self, count: usize) -> Result<(), PakError> {
         match self.items.get().checked_sub(count as u64) {
             Some(remaining) => {
@@ -306,6 +314,11 @@ impl Budget {
     #[cold]
     pub fn blame(&self, ty: &'static str, field: &'static str) -> Failed {
         self.fail(self.why(Failed).in_field(ty, field))
+    }
+
+    #[cold]
+    pub fn blame_item<Row: Encode>(&self, failed: Failed) -> Failed {
+        self.fail(self.why(failed).in_item::<Row>())
     }
 
     #[cold]
@@ -465,6 +478,15 @@ impl<'a> Reader<'a> {
     }
 
     #[inline]
+    pub(super) fn rows<Row: Pak, R>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<R, Failed>,
+    ) -> Result<R, Failed> {
+        part_of_rows!(Row, self, self.deeper::<Row, _>(read))
+            .map_err(|failed| self.budget.blame_item::<Row>(failed))
+    }
+
+    #[inline]
     pub(super) fn deeper<T: Pak, R>(
         &mut self,
         get: impl FnOnce(&mut Self) -> Result<R, Failed>,
@@ -495,13 +517,13 @@ impl<'a> Reader<'a> {
     ) -> Result<Vec<T>, Failed> {
         let mut values = Vec::new();
         let mut guard = Guard::new(&mut values, wipe, self.secret);
-        self.rows(count, packed, &mut *guard)?;
+        self.fill_rows(count, packed, &mut *guard)?;
 
         guard.disarm();
         Ok(values)
     }
 
-    fn rows<T: Pak, F: Fill<T>>(
+    fn fill_rows<T: Pak, F: Fill<T>>(
         &mut self,
         count: usize,
         packed: bool,
@@ -538,7 +560,6 @@ impl<'a> Reader<'a> {
         )
     }
 
-    // A call with 0 rows reserves space after the first chunk opens.
     fn tables(
         &mut self,
         columns: Columns,
@@ -549,6 +570,7 @@ impl<'a> Reader<'a> {
     ) -> Result<(), Failed> {
         self.check(self.check_table(count))?;
         let mut table = Table::new(self.depth, self.budget);
+        table.limits = self.limits;
         let mut remaining = count;
 
         while remaining > 0 {
@@ -574,6 +596,14 @@ impl<'a> Reader<'a> {
             self.check(self.check_table(count))?;
             return self.budget.check(numbers(self, count));
         }
+        if count >= BLOCK {
+            if let Some(values) = self.raw_rows::<N, 1, 1>(count, false) {
+                return Ok(values.into_flattened().into_flattened());
+            }
+            if let Some(values) = self.bit_rows(count) {
+                return Ok(values);
+            }
+        }
         self.plain_numbers(count, N::ZERO, N::read_all)
     }
 
@@ -594,15 +624,34 @@ impl<'a> Reader<'a> {
         count: usize,
         packed: bool,
     ) -> Option<Vec<[[T; N]; M]>> {
-        let (&header, rest) = self.rest.split_first()?;
-        let raw = packed && count > 0 && !self.secret && header == 8 * T::LIST.bytes;
-        if !raw {
+        if count == 0 || self.secret {
             return None;
         }
+        let rest = match packed {
+            true => self.rest.strip_prefix(&[T::RAW])?,
+            false if T::KIND.is_float || T::KIND.bytes == 1 => self.rest,
+            false => return None,
+        };
 
         let size = size_of::<[[T; N]; M]>().checked_mul(count)?;
         let (bytes, rest) = rest.split_at_checked(size)?;
         let values = T::of_rows(bytes)?;
+        self.rest = rest;
+        Some(values)
+    }
+
+    fn bit_rows<N: Number>(&mut self, count: usize) -> Option<Vec<N>> {
+        if self.secret {
+            return None;
+        }
+        let (bytes, rest) = self.rest.split_at_checked(count.div_ceil(8))?;
+        let last = bytes.last()?;
+        if !count.is_multiple_of(8) && last >> (count % 8) != 0 {
+            return None;
+        }
+
+        let mut values = N::of_bits(bytes)?;
+        values.truncate(count);
         self.rest = rest;
         Some(values)
     }
@@ -742,17 +791,18 @@ impl<'a> Reader<'a> {
         self.take(length)
     }
 }
+impl Limited for Reader<'_> {
+    #[cfg_attr(fast, inline(always))]
+    fn limits(&mut self) -> &mut Option<&'static Limits> {
+        &mut self.limits
+    }
+}
 impl<'a> Source<'a> for Reader<'a> {
     type Outer = ();
 
     #[cfg_attr(fast, inline(always))]
     fn budget(&self) -> &'a Budget {
         self.budget
-    }
-
-    #[cfg_attr(fast, inline(always))]
-    fn max(&mut self) -> &mut usize {
-        &mut self.max_len
     }
 
     #[inline]
@@ -826,21 +876,43 @@ impl<'a> Source<'a> for Reader<'a> {
             self.check(self.budget.count_items(count))?;
         }
         self.charge(item.saturating_mul(count))?;
-        self.deeper::<T, _>(|reader| T::get_list(reader, count, packed, wipe))
+        self.rows::<T, _>(|reader| T::get_list(reader, count, packed, wipe))
+    }
+
+    fn raw_bytes(&mut self) -> Result<Option<&'a [u8]>, Failed> {
+        let before = self.rest;
+        let (count, packed) = self.count()?;
+        if count == 0 && !packed {
+            return Ok(Some(&[]));
+        }
+        if packed {
+            self.check(self.check_table(count))?;
+            if self.rest.split_off_first() != Some(&u8::RAW) {
+                self.rest = before;
+                return Ok(None);
+            }
+        }
+
+        self.charge(const { slot::<u8>() }.saturating_mul(count))?;
+        self.deeper::<u8, _>(|reader| reader.budget.check(reader.take(count)))
+            .map(Some)
     }
 
     #[inline]
-    fn fill<T: Pak>(&mut self, into: &mut impl Fill<T>, item: usize) -> Result<usize, Failed> {
+    fn fill<T: Pak, F: Fill<T>>(&mut self, into: &mut F, item: usize) -> Result<usize, Failed> {
         let (count, packed) = self.count()?;
+        if const { F::ROOM < usize::MAX } {
+            self.check(self.budget.within(count, F::ROOM, "values"))?;
+        }
         if count == 0 && !packed {
             return Ok(0);
         }
 
-        if !(T::BYTE && is_list(into)) {
+        if const { !(T::BYTE && F::LIST) } {
             self.check(self.budget.count_items(count))?;
         }
         self.charge(item.saturating_mul(count))?;
-        self.deeper::<T, _>(|reader| reader.rows(count, packed, into))?;
+        self.rows::<T, _>(|reader| reader.fill_rows(count, packed, into))?;
         Ok(count)
     }
 
@@ -864,10 +936,6 @@ impl<'a> Source<'a> for Reader<'a> {
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Failed> {
         self.budget.check(self.array())
     }
-}
-
-const fn is_list<T, F: Fill<T>>(_: &F) -> bool {
-    F::LIST
 }
 
 #[inline]

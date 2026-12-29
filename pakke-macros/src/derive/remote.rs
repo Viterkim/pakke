@@ -108,7 +108,6 @@ pub fn conversions(
     let borrowed = from(quote!(&#alias), &copy, &bounds, value(true));
     let value = value(false);
 
-    // An alias can't be a tuple struct constructor, so we need `Key { 0: ... }`.
     let has_numbers = body
         .fields()
         .any(|member| matches!(member.name, Member::Unnamed(_)));

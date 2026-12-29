@@ -12,7 +12,6 @@ use syn::{
     parse_quote_spanned, punctuated::Punctuated, spanned::Spanned, visit::Visit,
 };
 
-// rustc rejects purely recursive uses of T. In `struct Node<T>(other::Node<T>)` the Nodes must differ.
 type Module = (bool, Vec<Ident>);
 
 struct ParameterUses<'a> {
@@ -510,7 +509,6 @@ pub fn unsized_parameters(generics: &Generics) -> HashSet<Ident> {
     found
 }
 
-// T::Key doesn't identify T, two types can have the same key.
 pub fn unseen<'a, 'l>(
     generics: &'a Generics,
     body: &Body,
@@ -524,9 +522,7 @@ pub fn unseen<'a, 'l>(
     limits.for_each(|max| seen.visit_expr(max));
     for field in body.fields() {
         seen.visit_type(field.wire());
-        if let Some(max) = &field.max_len {
-            seen.visit_expr(max);
-        }
+        field.limit.each_max(&mut |max| seen.visit_expr(max));
     }
 
     let is_unseen = |param: &&GenericParam| match param {
@@ -600,7 +596,6 @@ pub fn add_whole_bounds(
     generics: &mut Generics,
     ty: &Type,
     wire: &Type,
-    limited: bool,
     direction: Direction,
     pakke: &TokenStream,
 ) {
@@ -612,9 +607,6 @@ pub fn add_whole_bounds(
     if has_type(wire, generics) {
         let bound = direction.trait_path(pakke);
         bounds.push(parse_quote!(#wire: #bound));
-        if limited {
-            bounds.push(parse_quote!(#wire: #pakke::MaxLen));
-        }
     }
     generics.make_where_clause().predicates.extend(bounds);
 }
@@ -660,17 +652,8 @@ pub fn add_bounds(
         borrowed: 0,
         recursive: 0,
     };
-    let mut limited = Vec::new();
     for field in body.active() {
-        let wire = field.wire();
-        walk.parts(wire);
-
-        if field.max_len.is_some()
-            && let Some(&last) = walk.bounds.last()
-            && std::ptr::eq(last, borrowed_from(wire))
-        {
-            limited.push(last);
-        }
+        walk.parts(field.wire());
     }
 
     if direction.is_decode() {
@@ -755,22 +738,10 @@ pub fn add_bounds(
         }
     }
 
-    let mut limited_seen = HashSet::new();
-    for ty in limited
-        .into_iter()
-        .filter(|ty| first_bound(ty, &mut limited_seen))
-    {
-        generics
-            .make_where_clause()
-            .predicates
-            .push(parse_quote!(#ty: #pakke::MaxLen));
-    }
-
     let whole = walk.bounds.into_iter().map(|ty| (ty.clone(), None));
     let keyed = walk.keyed.into_iter().map(|ty| {
         let mut ty = ty.clone();
         let mut lifetimes = Vec::new();
-        // rustc can't choose between maps that differ only in lifetimes.
         ReplaceLifetimes::Fresh(&mut lifetimes).visit_type_mut(&mut ty);
         (ty, Some(quote!(for<#(#lifetimes),*>)))
     });

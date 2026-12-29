@@ -8,7 +8,6 @@ cargo fmt --manifest-path extras/Cargo.toml --check
 cargo test --workspace --all-features
 cargo test -p pakke
 
-# usize is 32 bit in a browser
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node $PWD/checks/wasm.mjs" \
     cargo test -p pakke --all-features --target wasm32-unknown-unknown --test data --test format
 

@@ -2,8 +2,8 @@ use super::boxes::shared_size;
 #[cfg(feature = "arrayvec")]
 use crate::within;
 use crate::{
-    Encode, Failed, Held, MaxLen, Most, Pak, PakError, Shape, Sink, Slots, Source, Walk, length_of,
-    sealed::Sealed,
+    Encode, Failed, Held, Holds, Most, Pak, PakError, Place, Shape, Sink, Slots, Source, Walk,
+    Weight, length_of,
 };
 #[cfg(target_has_atomic = "ptr")]
 use alloc::sync::Arc;
@@ -20,6 +20,12 @@ use zeroize::Zeroize;
 const TEXT_SIZE: usize = shared_size::<u8>(16);
 
 macro_rules! text {
+    (@room) => {
+        usize::MAX
+    };
+    (@room $n:ident) => {
+        $n
+    };
     (@len $value:ident) => {
         $value.len()
     };
@@ -54,7 +60,12 @@ macro_rules! text {
             const INLINE: usize = $inline;
             const STACK: usize = 0;
             const SLOTS: Slots = Slots::TEXT;
-            const MOST: Most = Most::limited(Self::HELD, usize::MAX);
+            const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+            const PLACE: Place = Place {
+                holds: Holds::Text { room: text!(@room $($n)?) },
+                parts: &[],
+            };
+            const HELD: Held = Held::parts(&[]);
 
             fn wire_shape(shape: &mut impl Shape) {
                 shape.leaf(format_args!($label $(, $n)?));
@@ -65,6 +76,11 @@ macro_rules! text {
             }
 
             #[inline]
+            fn weigh(&self, weight: &mut Weight) {
+                weight.text(text!(@len self $(, $kind)?));
+            }
+
+            #[inline]
             fn initial_capacity(&self) -> usize {
                 let length = text!(@len self $(, $kind)?);
                 length + length_of(length as u64)
@@ -72,19 +88,12 @@ macro_rules! text {
 
             #[cfg_attr(fast, inline(always))]
             fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
-                sink.text(text!(@text self $(, $kind)?))
+                sink.text(text!(@text self $(, $kind)?), text!(@room $($n)?))
             }
 
             $($more)*
 
             encode_data!();
-        }
-        impl $(<const $n: usize>)? Sealed for $ty {}
-        impl $(<const $n: usize>)? MaxLen for $ty {
-            const HELD: Held = Held {
-                $(room: $n,)?
-                ..Held::TEXT
-            };
         }
     };
     (

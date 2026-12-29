@@ -183,7 +183,6 @@ fn spread<const W: usize>(window: &[u8]) -> u64 {
     word & mask | (word >> W & mask) << 8
 }
 
-// Add the top bits separately so nothing carries into the next byte.
 #[cfg_attr(fast, inline(always))]
 fn plus<L: Lane>(word: u64, base: L) -> [u8; 8] {
     let base = base.wide().wrapping_mul(0x0101_0101_0101_0101);

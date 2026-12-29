@@ -148,7 +148,6 @@ pub fn wire_sources(
     sources
 }
 
-// Following every field can hit a cycle when `bound` allows mutual recursion.
 fn add_sources(
     ty: &Type,
     name: &Ident,
@@ -177,7 +176,6 @@ fn add_sources(
         return true;
     }
 
-    // Use T to avoid ambiguous &'a T and &'b T bounds. For str only &str implements Encode.
     if !Borrows::of(ty).any() || uses_unsized_parameter(ty, generics) {
         sources.push(ByteSource::new(ty));
         return false;
@@ -234,7 +232,6 @@ fn add_bound_sources(generics: &Generics, bound: &[WherePredicate], sources: &mu
     }
 }
 
-// A public struct can't name a private field type in Encode::Bytes. Let rustc infer it from a bound.
 pub fn bytes_of(
     sources: &[ByteSource],
     generics: &mut Generics,

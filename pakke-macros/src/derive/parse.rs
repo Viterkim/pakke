@@ -1,4 +1,6 @@
-use super::{Body, Member, Missing, Options, bounds::check_recursive_reference};
+use super::{
+    Body, Member, Missing, Options, bounds::check_recursive_reference, limit::each_option,
+};
 use crate::names;
 use quote::ToTokens;
 use std::collections::HashSet;
@@ -28,7 +30,7 @@ pub fn options(attrs: &[Attribute]) -> syn::Result<Options> {
     let mut options = Options::default();
 
     for attribute in attributes(attrs) {
-        attribute.parse_nested_meta(|meta| {
+        each_option(attribute, |meta| {
             if meta.path.is_ident("crate") {
                 value(meta, &mut options.krate, "duplicate pak(crate = path)")
             } else if meta.path.is_ident("bound") {
@@ -58,9 +60,7 @@ pub fn options(attrs: &[Attribute]) -> syn::Result<Options> {
                 options.default = Some(meta.path);
                 Ok(())
             } else if meta.path.is_ident("reset") {
-                Err(meta.error(
-                    "pak(reset) goes on the field whose old value can be thrown away",
-                ))
+                Err(meta.error("pak(reset) goes on the field whose old value can be thrown away"))
             } else if meta.path.is_ident("was") {
                 options.was.push(old_name(&meta.value()?.parse()?)?);
                 Ok(())
@@ -68,10 +68,14 @@ pub fn options(attrs: &[Attribute]) -> syn::Result<Options> {
                 value(meta, &mut options.send_as, "duplicate pak(as = Type)")
             } else if meta.path.is_ident("remote") {
                 value(meta, &mut options.remote, "duplicate pak(remote = Type)")
-            } else if meta.path.is_ident("max_len") {
-                value(meta, &mut options.max_len, "duplicate pak(max_len = ...)")
+            } else if options.limit.parse(&meta)? {
+                Ok(())
             } else if meta.path.is_ident("max_items") {
-                value(meta, &mut options.max_items, "duplicate pak(max_items = ...)")
+                value(
+                    meta,
+                    &mut options.max_items,
+                    "duplicate pak(max_items = ...)",
+                )
             } else if meta.path.is_ident("check") {
                 value(meta, &mut options.check, "duplicate pak(check = ...)")
             } else {
@@ -88,7 +92,13 @@ pub fn options(attrs: &[Attribute]) -> syn::Result<Options> {
 
 fn check_send_as(options: &Options) -> syn::Result<()> {
     let Some(wire) = &options.send_as else {
-        return Ok(());
+        return match options.limit.first_part() {
+            Some(part) => Err(syn::Error::new(
+                part,
+                "this goes on the field, on the type only pak(max_len = ...) for the whole message",
+            )),
+            None => Ok(()),
+        };
     };
 
     let message = if options.secret {
@@ -156,7 +166,6 @@ fn old_name(written: &LitStr) -> syn::Result<LitStr> {
     Ok(LitStr::new(&name.to_string(), written.span()))
 }
 
-// #[pak(was = "0")] on a named field refers to an old tuple field.
 pub fn is_tuple_index(name: &LitStr) -> bool {
     let name = name.value();
     !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
@@ -209,7 +218,7 @@ fn check_secret(secret: &Path) -> syn::Result<()> {
     ))
 }
 
-// Without the feature `as` could send a Zeroizing as plain text.
+// Without the feature, `as` could copy a `Zeroizing` into a buffer we never wipe.
 pub fn check_zeroizing(ty: &Type) -> syn::Result<()> {
     if cfg!(feature = "zeroize") {
         return Ok(());
@@ -229,7 +238,7 @@ pub fn check_zeroizing(ty: &Type) -> syn::Result<()> {
 pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()> {
     let mut secret = None;
     for attribute in attributes(attrs) {
-        attribute.parse_nested_meta(|meta| {
+        each_option(attribute, |meta| {
             if meta.path.is_ident("skip") {
                 if field.skip {
                     return Err(meta.error("duplicate pak(skip)"));
@@ -246,8 +255,8 @@ pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()>
                 Ok(())
             } else if meta.path.is_ident("as") {
                 value(meta, &mut field.send_as, "duplicate pak(as = Type)")
-            } else if meta.path.is_ident("max_len") {
-                value(meta, &mut field.max_len, "duplicate pak(max_len = ...)")
+            } else if field.limit.parse(&meta)? {
+                Ok(())
             } else if meta.path.is_ident("check") {
                 value(meta, &mut field.check, "duplicate pak(check = ...)")
             } else if meta.path.is_ident("max_items") {
@@ -285,7 +294,7 @@ pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()>
                 Ok(())
             } else {
                 Err(meta.error(
-                    "expected pak(default), pak(reset), pak(was = \"old_name\"), pak(skip), pak(as = Type), pak(secret), pak(max_len = ...) or pak(check = method)",
+                    "expected pak(default), pak(reset), pak(was = \"old_name\"), pak(skip), pak(as = Type), pak(secret), pak(max_len = ...), pak(item(max_len = ...)) or pak(check = method)",
                 ))
             }
         })?;
@@ -314,9 +323,9 @@ pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()>
         ));
     }
 
-    if let Some(max_len) = &field.max_len {
-        return Err(syn::Error::new_spanned(
-            max_len,
+    if let Some(limit) = field.limit.first() {
+        return Err(syn::Error::new(
+            limit,
             "a skipped field isn't sent, so there's no length for max_len to check",
         ));
     }

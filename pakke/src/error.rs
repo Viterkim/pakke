@@ -7,6 +7,9 @@ use core::{
 };
 use er::*;
 
+use super::Encode;
+
+const UNNAMED: [&str; 3] = ["list", "tuple", "map"];
 const TOO_LONG: &str = "a list or text in here is too long for a table";
 
 /// [`encode`](crate::encode()) and [`decode`](crate::decode()) return `(PakError, String)` on failure. Match on
@@ -35,6 +38,7 @@ impl PakError {
             PakReason::TypeChanged { .. }
                 | PakReason::ValueRefused { .. }
                 | PakReason::MaxLen { .. }
+                | PakReason::MessageTooLong { .. }
         )
     }
 
@@ -66,6 +70,16 @@ impl PakError {
         self
     }
 
+    #[cold]
+    pub(super) fn in_item<Row: Encode>(self) -> Self {
+        let is_named = matches!(self.path.first(), Some(field) if !UNNAMED.contains(&field.ty));
+        let is_max = matches!(self.reason, PakReason::MaxLen { .. });
+        if is_named || !is_max || Row::PLACE.is_row() {
+            return self;
+        }
+        self.in_field("list", "item")
+    }
+
     #[doc(hidden)]
     #[cold]
     pub fn empty_enum<T>() -> Self {
@@ -78,10 +92,13 @@ impl PakError {
         Self::invalid("unknown variant", Some(tag as u64)).in_field(type_name::<T>(), "tag")
     }
 
-    // `encode_limited` retries without tables on this error.
     #[cold]
     pub(super) fn too_long() -> Self {
         Self::invalid(TOO_LONG, None)
+    }
+
+    pub(super) fn is_over(&self) -> bool {
+        matches!(self.reason, PakReason::MessageTooLong { .. })
     }
 
     pub(super) fn is_too_long(&self) -> bool {
@@ -215,7 +232,7 @@ impl Error for Report {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PakField {
-    /// The type the field is in, from [`type_name`].
+    /// The enclosing type. Derived types use [`type_name`], containers use names like `list`, `tuple` and `map`.
     pub ty: &'static str,
     pub name: &'static str,
 }
@@ -223,12 +240,16 @@ pub struct PakField {
 #[derive(Er)]
 #[er(no_new)]
 pub enum PakReason {
-    /// Over `max_len`, `max_items` or the capacity of an `ArrayVec` or `ArrayString`.
-    /// `max_len` counts bytes for text and whole messages, items for lists.
+    /// Over a field's `max_len` (bytes of text or items in a list), the message's `max_items`
+    /// or the capacity of an `ArrayVec` or `ArrayString`. Also used for the file size limit in `load_file`.
     MaxLen {
         count: usize,
         max: usize,
         unit: &'static str,
+    },
+    /// Over the `max_len` on the whole message. This can happen when every field fits.
+    MessageTooLong {
+        max: usize,
     },
     /// Large types can count for several levels.
     TooDeep {

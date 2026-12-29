@@ -1,9 +1,4 @@
-use super::{
-    Encode, MEMORY_PER_BYTE, MaxLen,
-    encode::length_of,
-    slot,
-    table::{ARRAY_COLUMNS, CHUNK},
-};
+use super::{Encode, Holds, Limits, MEMORY_PER_BYTE, Place, encode::length_of, slot};
 
 /// Maximum encoded size in bytes. Use `max_len::<Position>()` as a const for your buffer size.
 ///
@@ -95,7 +90,7 @@ impl Open {
 }
 
 #[track_caller]
-const fn fail(parts: &[&str]) -> ! {
+pub const fn fail(parts: &[&str]) -> ! {
     let mut text = [0; 1024];
     let mut length = 0;
     let mut part = 0;
@@ -121,8 +116,6 @@ pub struct Most {
     pub bytes: usize,
     pub item: usize,
     pub memory: usize,
-    // One header byte per column, even if the whole column is zeros.
-    pub columns: usize,
     pub open: Option<Open>,
     pub open_count: Option<Open>,
 }
@@ -131,7 +124,6 @@ impl Most {
         bytes: 0,
         item: 0,
         memory: 0,
-        columns: 0,
         open: None,
         open_count: None,
     };
@@ -142,8 +134,74 @@ impl Most {
         T::MOST
     }
 
-    pub const fn within<T: MaxLen>(max: usize) -> Self {
-        Self::limited(T::HELD, max)
+    pub const fn within<T: Encode>(limits: &'static Limits) -> Self {
+        Self::inside_place(&T::PLACE, &T::HELD, Some(limits))
+    }
+
+    pub const fn container(place: &Place, held: &Held) -> Self {
+        Self::inside_place(place, held, None)
+    }
+
+    const fn inside_place(place: &Place, held: &Held, limits: Option<&'static Limits>) -> Self {
+        let max = match limits {
+            Some(limits) => limits.max_len,
+            None => usize::MAX,
+        };
+        match place.holds {
+            Holds::Nothing | Holds::Own => held.own,
+            Holds::Text { room } => Self::text(min_size(max, room)),
+            Holds::List { room } => Self::part(place, held, limits, 0).listed(
+                min_size(max, room),
+                held.slot,
+                held.is_bytes,
+            ),
+            Holds::Entries => {
+                let row = match place.parts.len() {
+                    1 => Self::part(place, held, limits, 0),
+                    _ => Self::all_parts(place, held, limits),
+                };
+                row.listed(max, held.slot, held.is_bytes)
+                    .with_memory(held.first)
+                    .inside()
+            }
+            Holds::Row | Holds::Fields => Self::all_parts(place, held, limits),
+            Holds::Array(count) => Self::part(place, held, limits, 0).array(count),
+            Holds::Pointer => Self::part(place, held, limits, 0).with_memory(held.slot),
+            Holds::Variants => {
+                let mut largest = Self::NOTHING;
+                let mut index = 0;
+                while index < place.parts.len() {
+                    largest = largest.or(Self::part(place, held, limits, index));
+                    index += 1;
+                }
+                largest.tagged(2)
+            }
+            Holds::Secret { has_own } => Self::part(place, held, limits, 0).secret(has_own),
+        }
+    }
+
+    const fn part(
+        place: &Place,
+        held: &Held,
+        limits: Option<&'static Limits>,
+        index: usize,
+    ) -> Self {
+        let (part, inside) = place.parts[index];
+        let limits = match limits {
+            Some(limits) => limits.part(part),
+            None => None,
+        };
+        Self::inside_place(inside, held.parts[index], limits)
+    }
+
+    const fn all_parts(place: &Place, held: &Held, limits: Option<&'static Limits>) -> Self {
+        let mut sum = Self::NOTHING;
+        let mut index = 0;
+        while index < place.parts.len() {
+            sum = sum.plus(Self::part(place, held, limits, index));
+            index += 1;
+        }
+        sum.inside()
     }
 
     pub const fn and(self, next: Self, name: &'static str) -> Self {
@@ -171,14 +229,13 @@ impl Most {
             bytes: max_size(self.bytes, other.bytes),
             item: max_size(self.item, other.item),
             memory: max_size(self.memory, other.memory),
-            columns: self.columns.saturating_add(other.columns),
             open: Open::first(self.open, other.open),
             open_count: Open::first(self.open_count, other.open_count),
         }
     }
 
     pub const fn optional(self) -> Self {
-        Self::variants([Self::NOTHING, self])
+        self.tagged(2)
     }
 
     pub const fn tagged(self, variants: usize) -> Self {
@@ -186,7 +243,6 @@ impl Most {
         Self {
             bytes: self.bytes.saturating_add(tag),
             memory: self.memory.saturating_add(8),
-            columns: self.columns.saturating_add(1),
             ..self
         }
     }
@@ -194,7 +250,6 @@ impl Most {
     pub const fn number(bytes: usize) -> Self {
         Self {
             bytes,
-            columns: 1,
             ..Self::NOTHING
         }
     }
@@ -214,16 +269,20 @@ impl Most {
         let mut sum = Self::NOTHING;
         let mut index = 0;
         while index < N {
-            let field = fields[index];
-            sum.bytes = sum.bytes.saturating_add(field.bytes);
-            sum.item = max_size(sum.item, field.item);
-            sum.memory = sum.memory.saturating_add(field.memory);
-            sum.columns = sum.columns.saturating_add(field.columns);
-            sum.open = Open::first(sum.open, field.open);
-            sum.open_count = Open::first(sum.open_count, field.open_count);
+            sum = sum.plus(fields[index]);
             index += 1;
         }
         sum.inside()
+    }
+
+    const fn plus(self, field: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(field.bytes),
+            item: max_size(self.item, field.item),
+            memory: self.memory.saturating_add(field.memory),
+            open: Open::first(self.open, field.open),
+            open_count: Open::first(self.open_count, field.open_count),
+        }
     }
 
     pub const fn variants<const N: usize>(variants: [Self; N]) -> Self {
@@ -237,15 +296,9 @@ impl Most {
     }
 
     pub const fn array(self, count: usize) -> Self {
-        let columns = self.columns.saturating_mul(count);
         Self {
             bytes: self.bytes.saturating_mul(count),
             memory: self.memory.saturating_mul(count),
-            columns: if columns > ARRAY_COLUMNS {
-                self.columns
-            } else {
-                columns
-            },
             ..self.inside()
         }
     }
@@ -253,25 +306,21 @@ impl Most {
     pub const fn list(self, max: usize, slot: usize) -> Self {
         let count = length_of((max as u64).saturating_mul(2).saturating_add(1));
         let memory = self.memory.saturating_add(slot);
-        let columns = max.div_ceil(CHUNK).saturating_mul(self.columns);
         let items = padded(self.bytes, memory).saturating_mul(max);
         Self {
-            bytes: items.saturating_add(columns).saturating_add(count),
+            bytes: items.saturating_add(count),
             memory: memory.saturating_mul(max),
-            columns: self.columns.saturating_add(1),
             ..self.inside()
         }
     }
 
-    pub const fn endless(self, slot: usize, rows: usize) -> Self {
+    pub const fn endless(self, slot: usize) -> Self {
         let item = padded(self.bytes, self.memory.saturating_add(slot));
-        let item = item.saturating_add(self.columns.div_ceil(rows));
         let inside = self.inside();
         Self {
             bytes: length_of(u64::MAX),
             item: max_size(item, self.item),
             memory: 0,
-            columns: self.columns.saturating_add(1),
             open: inside.open,
             open_count: Open::first(inside.open_count, Some(Open::HERE)),
         }
@@ -285,11 +334,14 @@ impl Most {
     }
 
     pub const fn sent_list<W: Encode>(item: Self, max: usize, size: usize) -> Self {
-        let slot = slot::<W>().saturating_add(size);
+        item.listed(max, slot::<W>().saturating_add(size), W::BYTE)
+    }
+
+    const fn listed(self, max: usize, slot: usize, is_bytes: bool) -> Self {
         match max {
-            usize::MAX if W::BYTE => Self::text(usize::MAX),
-            usize::MAX => item.endless(slot, W::MIN_ROWS),
-            max => item.list(max, slot),
+            usize::MAX if is_bytes => Self::text(usize::MAX),
+            usize::MAX => self.endless(slot),
+            max => self.list(max, slot),
         }
     }
 
@@ -303,26 +355,8 @@ impl Most {
         };
         Self {
             bytes: self.bytes.saturating_add(length),
-            columns: 1,
             ..self
         }
-    }
-
-    pub const fn limited(held: Held, max: usize) -> Self {
-        let max = min_size(max, held.room);
-        let mut limits = match held.slot {
-            None => Self::text(max),
-            Some(slot) => held.item.list(max, slot),
-        };
-        limits.bytes = limits.bytes.saturating_add(held.options);
-        limits.columns = limits.columns.saturating_add(held.options);
-
-        let mut secret = 0;
-        while secret < held.secrets {
-            limits = limits.secret(false);
-            secret += 1;
-        }
-        limits
     }
 }
 
@@ -340,26 +374,53 @@ const fn min_size(a: usize, b: usize) -> usize {
 
 #[derive(Clone, Copy)]
 pub struct Held {
-    pub item: Most,
-    pub slot: Option<usize>,
-    pub room: usize,
-    pub options: usize,
-    pub secrets: usize,
+    own: Most,
+    is_bytes: bool,
+    slot: usize,
+    first: usize,
+    parts: &'static [&'static Self],
 }
 impl Held {
-    pub const TEXT: Self = Self {
-        item: Most::NOTHING,
-        slot: None,
-        room: usize::MAX,
-        options: 0,
-        secrets: 0,
-    };
-
-    pub const fn list(item: Most, slot: usize) -> Self {
+    pub const fn own(own: Most) -> Self {
         Self {
-            item,
-            slot: Some(slot),
-            ..Self::TEXT
+            own,
+            is_bytes: false,
+            slot: 0,
+            first: 0,
+            parts: &[],
+        }
+    }
+
+    pub const fn parts(parts: &'static [&'static Self]) -> Self {
+        Self {
+            parts,
+            ..Self::own(Most::NOTHING)
+        }
+    }
+
+    pub const fn list<T: Encode>(slot: usize, parts: &'static [&'static Self]) -> Self {
+        Self {
+            is_bytes: T::BYTE,
+            slot,
+            ..Self::parts(parts)
+        }
+    }
+
+    pub const fn map<Row: Encode>(
+        slot: usize,
+        first: usize,
+        parts: &'static [&'static Self],
+    ) -> Self {
+        Self {
+            first,
+            ..Self::list::<Row>(slot, parts)
+        }
+    }
+
+    pub const fn pointer(slot: usize, inside: &'static [&'static Self]) -> Self {
+        Self {
+            slot,
+            ..Self::parts(inside)
         }
     }
 }

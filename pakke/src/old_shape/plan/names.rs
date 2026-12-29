@@ -15,7 +15,6 @@ use alloc::{
 const NAME_MEMORY: usize = 64;
 
 impl Planner<'_> {
-    // Only the name distinguishes a nested `Kmh(f32)` from `Mph(f32)`.
     pub fn is_same_struct(
         &self,
         pair: (usize, usize),
@@ -40,7 +39,6 @@ impl Planner<'_> {
                 || old.parts().iter().zip(places).any(matched))
     }
 
-    // `Range` and `RangeInclusive` have identical fields.
     pub fn can_rename(&self, pair: (usize, usize)) -> bool {
         let (old, new) = (&self.old[pair.0], &self.new[pair.1]);
         let is_same = old.type_args() == new.type_args()
@@ -77,7 +75,6 @@ impl Planner<'_> {
         })
     }
 
-    // `was = "a"` wins over a new field named `a`.
     fn match_names<I: Iterator<Item = &'static str>>(
         &self,
         old: Vec<&str>,
@@ -146,7 +143,6 @@ pub fn mixed_up(old: &[Part<'_>], new: &[Part<'_>], places: &[Option<usize>]) ->
     if old.is_empty() || new.is_empty() && !positional(old) {
         return None;
     }
-    // The search below is quadratic for large tuples.
     if old.len() == new.len() && in_order(places) {
         return None;
     }
@@ -214,7 +210,6 @@ impl<'p> Names<'p> {
         Self { old, new }
     }
 
-    // Accept a module move only when the old name was unique and the old path is gone.
     pub fn is_same(&self, old: &str, new: &str) -> bool {
         let moved = |(index, short): (usize, &fn(&str) -> String)| {
             let key = short(old);
@@ -253,7 +248,6 @@ pub fn type_rename_hint(old: &Node<'_>, new: &Node<'_>) -> String {
         };
     }
 
-    // There's nowhere to put `was` on `Channel` in `Id<Channel>` or on a handwritten type.
     let can_replace = match (old.form, new.form) {
         (Form::Handwritten, Form::Handwritten) => {
             old.label.rsplit(' ').next() == new.label.rsplit(' ').next()
@@ -270,7 +264,6 @@ pub fn type_rename_hint(old: &Node<'_>, new: &Node<'_>) -> String {
         return String::new();
     }
 
-    // Keep the `struct ` prefix so replacing `Id<Channel>` won't change `MyId<Channel>`.
     let label = |node: &Node<'_>| match node.label.split_once(" VERSION = ") {
         Some((name, _)) => format!("{name} VERSION"),
         None => node.label.to_owned(),

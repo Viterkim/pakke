@@ -2,10 +2,11 @@
 #[cfg(feature = "arrayvec")]
 use arrayvec::{ArrayString, ArrayVec};
 use er::*;
-use pakke::{self as data, Encode, Pak, PakChangeKind};
+use pakke::{self as data, Encode, Pak, PakBytes, PakChangeKind};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::{NonZeroU8, NonZeroU32, TryFromIntError};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Pak, Debug, PartialEq)]
@@ -701,7 +702,7 @@ fn files() -> ErTest {
 
     let bytes = (0..=255).collect();
     data::save_file(&path, &Long { bytes }).er_test()?;
-    assert_reason(data::load_file::<Save>(&path), "PakReason::MaxLen");
+    assert_reason(data::load_file::<Save>(&path), "PakReason::MessageTooLong");
     assert!(!stale.exists());
     assert!(data::save_file(&folder, &Save { bytes: Vec::new() }).is_err());
 
@@ -1715,11 +1716,9 @@ fn duplicate_map_key() {
 
 #[test]
 fn column_overflow() {
-    // Base 65535 + 3 in a 2 bit column.
     let bytes = [33, 67, 255, 255, 3, 255, 255, 255, 255];
     assert_reason(data::decode::<Vec<u16>>(&bytes), "out of range");
 
-    // All zeros with a patch of 65536 for the first value.
     let bytes = [33, 199, 0, 20, 3, 255, 255, 3];
     assert_reason(data::decode::<Vec<u16>>(&bytes), "out of range");
 }
@@ -1884,7 +1883,6 @@ fn big_boxes() {
     let bytes = [[0, 1].repeat(62), vec![0, 0]].concat();
     assert_reason(data::decode::<Layer<4000>>(&bytes), "PakReason::TooDeep");
 
-    // Layer<65536> overflows the default test stack in debug builds.
     let thread = std::thread::Builder::new().stack_size(8 << 20);
     let decode = move || {
         let decoded = data::decode::<Layer<{ 64 << 10 }>>(&bytes);
@@ -2164,6 +2162,14 @@ fn secret_bytes() {
     let text = data::explain(&login).unwrap();
     assert!(!text.contains("hunter2"), "{text}");
 
+    #[derive(Pak)]
+    struct Retry(#[pak(secret)] PakBytes<Login>);
+
+    let retry = Retry(PakBytes::encode(&login).unwrap());
+    let sent: data::PakSecretBytes = data::encode(&retry).unwrap();
+    let text = data::explain_bytes::<Retry>(&sent);
+    assert!(text.contains("secret"), "{text}");
+
     let bytes = data::encode(&login).unwrap();
     let mut message = data::encode(&ToServer::Login(login)).unwrap();
     message[0] = 0;
@@ -2370,6 +2376,61 @@ fn max_len() -> ErTest {
     let long = data::encode(&name).er_test()?;
     assert_reason(data::decode::<Maybe>(&long), "PakReason::MaxLen");
     assert_reason(data::encode(&Maybe { name }), "PakReason::MaxLen");
+
+    Ok(())
+}
+
+#[test]
+fn limits_inside() -> ErTest {
+    type Members = Vec<(u64, Vec<String>)>;
+
+    #[derive(Pak, Clone, Default)]
+    struct Room<const MAX: usize> {
+        #[pak(max_len = MAX)]
+        end: Option<Result<(), String>>,
+        #[pak(max_len = 9, item(max_len = MAX))]
+        chunks: Vec<Vec<u8>>,
+        #[pak(max_len = 9, item(1(max_len = MAX, item(max_len = 9))))]
+        members: Option<Arc<Members>>,
+        #[pak(max_len = 9, key(max_len = MAX), value(item(max_len = MAX)))]
+        names: BTreeMap<String, [Box<str>; 2]>,
+        #[pak(1(some(max_len = MAX)))]
+        place: (u8, Option<std::borrow::Cow<'static, str>>),
+        #[cfg_attr(feature = "zeroize", pak(secret))]
+        #[pak(item(max_len = MAX))]
+        keys: Vec<String>,
+        free: Vec<String>,
+    }
+    const ANY: usize = usize::MAX;
+
+    let long = || String::from("Katten");
+    let changes: [fn(&mut Room<ANY>, String); 7] = [
+        |room, text| room.end = Some(Err(text)),
+        |room, text| room.chunks = vec![vec![], text.into()],
+        |room, text| room.members = Some(Arc::new(vec![(1, vec![text; 5])])),
+        |room, text| room.names = [(text, Default::default())].into(),
+        |room, text| room.names = [("".into(), ["".into(), text.into()])].into(),
+        |room, text| room.place.1 = Some(text.into()),
+        |room, text| room.keys = vec!["".into(), text],
+    ];
+    for change in changes {
+        let mut room = Room::<ANY> {
+            free: vec![long()],
+            ..Room::default()
+        };
+        change(&mut room, long());
+
+        for count in [1, 40] {
+            let bytes = data::encode(&vec![room.clone(); count]).er_test()?;
+            let _: Vec<Room<6>> = data::decode(&bytes).er_test()?;
+            let rooms: Vec<Room<4>> = pakke::same_program::decode(&bytes).er_test()?;
+
+            assert_reason(data::decode::<Vec<Room<4>>>(&bytes), "PakReason::MaxLen");
+            assert_reason(data::encode(&rooms), "PakReason::MaxLen");
+            assert_reason(data::encoded_len(&rooms), "PakReason::MaxLen");
+            assert_reason(data::explain(&rooms), "PakReason::MaxLen");
+        }
+    }
 
     Ok(())
 }
@@ -2594,6 +2655,353 @@ fn handwritten_table() {
     roundtrip((7u8, Album(vec![(1, vec![85; 3000]); 40])));
 }
 
+#[cfg(feature = "std")]
+#[test]
+fn explain_short_lists() -> ErTest {
+    let lists = vec![vec![(1u64, true); 20]; 20];
+    assert!(data::explain(&lists).er_test()?.contains("in columns"));
+    Ok(())
+}
+
+#[test]
+fn limits_end_with_the_part() {
+    #[derive(Pak, PartialEq, Debug)]
+    struct Own {
+        name: String,
+    }
+    #[derive(Pak, PartialEq, Debug)]
+    struct Node<T> {
+        value: T,
+        #[pak(max_len = 2)]
+        kids: Vec<Node<T>>,
+        #[pak(max_len = 2)]
+        names: BTreeMap<u8, Own>,
+    }
+
+    let name = String::from("Katten");
+    let node = |kids| Node {
+        value: 85u8,
+        kids,
+        names: BTreeMap::from([(1, Own { name: name.clone() })]),
+    };
+    roundtrip(node(vec![node(Vec::new())]));
+}
+
+#[test]
+fn every_container_takes_limits() -> ErTest {
+    use std::{borrow::Cow, collections::*, rc::Rc};
+
+    macro_rules! check {
+        ($($name:ident: $ty:ty, [$($limit:tt)*], $value:expr;)*) => { $({
+            #[derive(Pak, Clone)]
+            struct Free {
+                value: $ty,
+            }
+            #[derive(Pak, Clone)]
+            struct Limited {
+                #[pak($($limit)*)]
+                value: $ty,
+            }
+
+            let value: $ty = $value;
+            let limited = Limited { value: value.clone() };
+            let free = Free { value };
+            let name = stringify!($name);
+            assert!(data::encode(&limited).is_err(), "{name}");
+            assert!(data::encode(&vec![limited; 40]).is_err(), "{name} in a table");
+
+            let one = data::encode(&free).er_test()?;
+            let table = data::encode(&vec![free; 40]).er_test()?;
+            assert!(data::decode::<Limited>(&one).is_err(), "reading {name}");
+            assert!(data::decode::<Vec<Limited>>(&table).is_err(), "reading {name} in a table");
+        })* };
+    }
+    let name = || String::from("Katten");
+    check! {
+        some: Option<String>, [some(max_len = 2)], Some(name());
+        ok: Result<String, u8>, [ok(max_len = 2)], Ok(name());
+        err: Result<(), String>, [err(max_len = 2)], Err(name());
+        boxed: Box<String>, [max_len = 2], Box::new(name());
+        rc: Rc<String>, [max_len = 2], Rc::new(name());
+        arc: Arc<String>, [max_len = 2], Arc::new(name());
+        cow: Cow<'static, (u8, String)>, [1(max_len = 2)], Cow::Owned((1, name()));
+        tuple: (u8, String), [1(max_len = 2)], (1, name());
+        vec: Vec<String>, [item(max_len = 2)], vec![name()];
+        deque: VecDeque<String>, [item(max_len = 2)], [name()].into();
+        slice: Box<[String]>, [item(max_len = 2)], [name()].into();
+        rc_slice: Rc<[String]>, [item(max_len = 2)], [name()].into();
+        arc_slice: Arc<[String]>, [item(max_len = 2)], [name()].into();
+        cow_slice: Cow<'static, [String]>, [item(max_len = 2)], vec![name()].into();
+        bytes: Vec<Arc<[u8]>>, [item(max_len = 2)], vec![Arc::new([1; 9])];
+        array: [String; 2], [item(max_len = 2)], [name(), name()];
+        long_array: [String; 40], [item(max_len = 2)], std::array::from_fn(|_| name());
+        set: BTreeSet<String>, [item(max_len = 2)], [name()].into();
+        key: BTreeMap<String, u8>, [key(max_len = 2)], [(name(), 1)].into();
+        value: BTreeMap<u8, String>, [value(max_len = 2)], [(1, name())].into();
+    }
+    #[cfg(feature = "std")]
+    check! {
+        hash_set: HashSet<String>, [item(max_len = 2)], [name()].into();
+        hash_key: HashMap<String, u8>, [key(max_len = 2)], [(name(), 1)].into();
+        hash_value: HashMap<u8, String>, [value(max_len = 2)], [(1, name())].into();
+    }
+    #[cfg(feature = "arrayvec")]
+    check! {
+        array_vec: arrayvec::ArrayVec<String, 3>, [item(max_len = 2)], [name()].into_iter().collect();
+    }
+    Ok(())
+}
+
+#[cfg(feature = "zeroize")]
+#[test]
+fn limits_in_a_secret() -> ErTest {
+    #[derive(Clone, zeroize::Zeroize)]
+    struct Hand(String);
+    impl data::Encode for Hand {
+        type Bytes = Vec<u8>;
+
+        fn encode_data(&self, writer: &mut data::Writer) -> Result<(), data::PakError> {
+            writer.write(&self.0)
+        }
+    }
+    impl Pak for Hand {
+        fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
+            reader.read().map(Self)
+        }
+    }
+
+    #[derive(Pak)]
+    struct Keys<const MAX: usize> {
+        #[pak(secret, max_len = 1, item(0(max_len = MAX)))]
+        keys: Vec<(String, Hand)>,
+    }
+
+    let keys = |keys: &str| vec![(keys.into(), Hand("Katten".into()))];
+    let bytes = data::encode(&Keys::<9> {
+        keys: keys("Fuglen"),
+    })
+    .er_test()?;
+    data::decode::<Keys<9>>(&bytes).er_test()?;
+    assert!(data::decode::<Keys<4>>(&bytes).is_err());
+    Ok(())
+}
+
+#[test]
+fn empty_bytes_at_the_deepest_level() -> ErTest {
+    #[derive(Pak)]
+    struct Node {
+        bytes: Arc<[u8]>,
+        next: Option<Box<Node>>,
+    }
+
+    let mut node = None;
+    loop {
+        node = Some(Box::new(Node {
+            bytes: Arc::new([]),
+            next: node,
+        }));
+        let Ok(bytes) = data::encode(&node) else {
+            return Ok(());
+        };
+        data::decode::<Option<Box<Node>>>(&bytes).er_test()?;
+    }
+}
+
+#[test]
+fn message_in_a_result() -> ErTest {
+    #[derive(Pak, PartialEq, Debug)]
+    #[pak(max_len = 9)]
+    struct Small(String);
+
+    let long = "x".repeat(20);
+    let small = Ok::<_, String>(Small(long.clone()));
+    assert!(data::encode(&small).is_err());
+    let bytes = data::encode(&Ok::<_, String>(&long)).er_test()?;
+    assert!(data::decode::<Result<Small, String>>(&bytes).is_err());
+
+    roundtrip(Err::<Small, _>(long));
+    assert!(data::shape::<Result<Small, u8>>().contains("Ok: struct Small max_len = 9\n"));
+    Ok(())
+}
+
+#[test]
+fn limits_in_the_shape() {
+    #[derive(Pak)]
+    #[pak(max_len = 500)]
+    struct Down<const MAX: usize> {
+        #[pak(max_len = 3, item(1(max_len = MAX)))]
+        members: Arc<Vec<(u64, Vec<bool>)>>,
+        #[pak(max_len = MAX)]
+        end: Result<(), String>,
+        #[pak(key(max_len = MAX))]
+        names: BTreeMap<String, u8>,
+    }
+    #[derive(Pak)]
+    #[pak(max_items = 9)]
+    struct Up(bool);
+
+    let shape = data::shape::<((Up, Down<20>), Up)>();
+    for line in [
+        "0.0: struct Up max_items = 9\n",
+        "0.1: struct Down max_len = 500\n",
+        "0.1.members.item: Vec max_len = 3\n",
+        "0.1.members.item.item.1: Vec max_len = 20\n",
+        "0.1.end: Result\n",
+        "0.1.end.Err: String max_len = 20\n",
+        "0.1.names.key: String max_len = 20\n",
+        "1: struct Up max_items = 9\n",
+    ] {
+        assert!(shape.contains(line), "{line}{shape}");
+    }
+    assert_ne!(shape, data::shape::<((Up, Down<21>), Up)>());
+}
+
+#[test]
+fn protocol() {
+    #[derive(Pak)]
+    struct Up(u8);
+    #[derive(Pak)]
+    struct Down(u8);
+
+    let text = data::protocol::<Up>();
+    let version = concat!("pakke ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(text, version.to_owned() + &data::shape::<Up>());
+    assert_ne!(text, data::protocol::<Down>());
+}
+
+#[test]
+fn packed_message() -> ErTest {
+    #[derive(Pak)]
+    #[pak(max_items = 1)]
+    struct Command(Vec<u16>);
+
+    #[derive(Pak)]
+    #[pak(max_items = 0)]
+    struct Frame(#[pak(max_len = 3)] PakBytes<Command>);
+
+    let command = PakBytes::encode(&Command(vec![85])).er_test()?;
+    let frame = Frame(command.clone());
+    let bytes = data::encode(&frame).er_test()?;
+    assert_eq!(bytes, data::encode(&*command).er_test()?);
+
+    let too_many = data::encode(&vec![1u16, 2]).er_test()?;
+    let bytes = data::encode(&too_many).er_test()?;
+    let frame: Frame = data::decode(&bytes).er_test()?;
+    assert_reason(frame.0.decode(), "PakReason::MaxLen");
+
+    Ok(())
+}
+
+#[test]
+fn checked_bytes() -> ErTest {
+    let bytes = data::encode_to_sign(&[85u32; 64][..]).er_test()?;
+    let packed = PakBytes::<Vec<u32>>::from_bytes(bytes.clone()).er_test()?;
+    assert_eq!(*packed, bytes);
+
+    assert!(PakBytes::<u8>::from_bytes(vec![85, 0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn packed_shape() {
+    #[derive(Pak)]
+    #[pak(max_len = MAX)]
+    enum Command<const MAX: usize> {
+        Stop,
+        Again(PakBytes<Self>),
+    }
+
+    type Old = PakBytes<Command<100>>;
+    type New = PakBytes<Command<200>>;
+    let shape = data::shape::<Old>();
+    assert!(data::old_shape::<Old>("command", &shape).is_ok());
+    assert_ne!(data::protocol::<Old>(), data::protocol::<New>());
+
+    let raised = shape.replace("max_len = 100", "max_len = 99");
+    assert!(data::old_shape::<Old>("command", &raised).is_ok());
+    let lowered = shape.replace("max_len = 100", "max_len = 101");
+    assert!(data::old_shape::<Old>("command", &lowered).is_err());
+}
+
+#[test]
+fn like_a_message() {
+    #[derive(Pak)]
+    #[pak(max_len = 512)]
+    struct File {
+        id: u64,
+        name: String,
+        bytes: Vec<u8>,
+    }
+    #[derive(Pak)]
+    struct Page {
+        number: u32,
+        file: File,
+    }
+
+    let text = "\
+format 0
+tuple
+0: struct File max_len = 512
+File.id: u64
+File.name: String
+File.bytes: Vec
+File.bytes.item: u8
+1: struct Page
+Page.number: u32
+Page.file: like File
+";
+    assert_eq!(data::shape::<(File, Page)>(), text);
+}
+
+#[test]
+fn stricter_inside() -> ErTest {
+    #[derive(Pak, Debug, PartialEq, Default)]
+    struct Room<const MAX: usize> {
+        #[pak(item(max_len = MAX), reset)]
+        tags: Vec<String>,
+        #[pak(item(max_len = MAX), reset)]
+        names: Vec<String>,
+    }
+
+    let room = Room::<9> {
+        tags: vec!["Katten".into()],
+        names: vec!["Bo".into()],
+    };
+    let file = data::save(&room).er_test()?;
+    let (room, _) = data::load::<Room<4>>(&file).er_test()?;
+
+    assert_eq!(room.tags, Vec::<String>::new());
+    assert_eq!(room.names, ["Bo"]);
+
+    Ok(())
+}
+
+#[test]
+fn message_too_long() -> ErTest {
+    #[derive(Pak)]
+    #[pak(max_len = 2000)]
+    struct Down {
+        rows: Vec<Option<String>>,
+    }
+
+    for (count, text) in [(3, 3000), (31, 100), (5000, 9)] {
+        let down = Down {
+            rows: vec![Some("a".repeat(text)); count],
+        };
+        assert_reason(data::encoded_len(&down), "PakReason::MessageTooLong");
+
+        let mut bytes = vec![7];
+        let result = data::encode_into(&mut bytes, &down);
+        let Err((error, _)) = result else {
+            panic!("it's {} bytes", bytes.len());
+        };
+        assert_eq!(bytes, [7]);
+        assert_eq!(error.path, []);
+    }
+
+    Ok(())
+}
+
 #[test]
 fn message_limits() -> ErTest {
     #[derive(Pak, Debug, PartialEq)]
@@ -2609,13 +3017,14 @@ fn message_limits() -> ErTest {
     });
 
     let many = vec![vec![0; 2]; 2];
-    for (name, windows) in [("a".repeat(64), Vec::new()), (String::new(), many)] {
+    let long = ("a".repeat(64), Vec::new(), "PakReason::MessageTooLong");
+    for (name, windows, reason) in [long, (String::new(), many, "PakReason::MaxLen")] {
         let layout = Layout { name, windows };
-        assert_reason(data::encode(&layout), "PakReason::MaxLen");
-        assert_reason(data::explain(&layout), "PakReason::MaxLen");
+        assert_reason(data::encode(&layout), reason);
+        assert_reason(data::explain(&layout), reason);
 
         let bytes = data::encode(&(layout.name, layout.windows)).er_test()?;
-        assert_reason(data::decode::<Layout>(&bytes), "PakReason::MaxLen");
+        assert_reason(data::decode::<Layout>(&bytes), reason);
     }
 
     Ok(())

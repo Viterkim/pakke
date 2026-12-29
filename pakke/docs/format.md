@@ -48,17 +48,19 @@ We write twice the number of items as a varint and add 1 if it's a table.
 
 `0x21` is 33 so that's 16 items in a table. `41` means add a base (`07`) to every value and use 0 bits per item.
 
-We usually start packing at 32 items (16 for `u64`). Here's a whole `Vec` of 32 points in 6 bytes.
+We usually pack at 32 items (16 for `u64`), or earlier if we count 256 items including nested lists.
+
+Here's a whole `Vec` of 32 points in 6 bytes.
 
 ```text
 41          32 points in a table
-82 00 02    x starts at 0 and goes up by 1
+82 00 02    x starts at 0 and steps by 1
 41 05       y is always -3
 ```
 
 Each field has its own column. `82` means start and step (+1 zigzags to `02`), `41` is a base. Both use 0 bits per item here.
 
-If only a few numbers need extra bits we can put the exceptions after the column.
+Numbers needing extra bits can go after the column as exceptions. `81` means a byte length followed by plain varints.
 
 [The packing](../src/table/plan.rs)
 

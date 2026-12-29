@@ -1,9 +1,8 @@
-use super::{GUARDS, bounds::borrowed_from, whole::is_plain};
+use super::{GUARDS, Limit, bounds::borrowed_from, whole::is_plain};
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::{
-    Expr, GenericArgument, Ident, Path, PathArguments, PathSegment, Type, ext::IdentExt,
-    spanned::Spanned,
+    GenericArgument, Ident, Path, PathArguments, PathSegment, Type, ext::IdentExt, spanned::Spanned,
 };
 
 pub enum Conversion<'a> {
@@ -135,6 +134,11 @@ pub fn is_primitive(ty: &Type) -> bool {
     }
 }
 
+pub fn is_number(ty: &Type) -> bool {
+    let is_text = matches!(ty, Type::Path(path) if path.path.is_ident("String"));
+    is_primitive(ty) && !is_text
+}
+
 // The third & makes rustc try FieldPieces first. Drop it and a secret can stay in memory.
 pub fn field(ty: &Type, pakke: &TokenStream) -> TokenStream {
     let pieces = GUARDS.then(|| pieces(ty, pakke)).flatten();
@@ -152,43 +156,6 @@ pub fn read(ty: &Type, pakke: &TokenStream, source: &Ident) -> TokenStream {
         }
         // Without the < rustc underlines the whole derive for a borrowed field.
         false => quote_spanned!(ty.span()=> <#pakke::Field<#ty>>::pakke_get(#source)),
-    }
-}
-
-pub fn put_with_max_len(
-    ty: &Type,
-    max: Option<&Expr>,
-    put: TokenStream,
-    pakke: &TokenStream,
-    sink: &Ident,
-) -> TokenStream {
-    match max {
-        Some(max) => {
-            quote_spanned!(ty.span()=> #pakke::put_max::<#ty, _>(#sink, const { #max }, |#sink| #put))
-        }
-        None => put,
-    }
-}
-
-pub fn get_with_max_len(
-    ty: &Type,
-    max: Option<&Expr>,
-    get: TokenStream,
-    pakke: &TokenStream,
-    source: &Ident,
-) -> TokenStream {
-    match max {
-        Some(max) => {
-            quote_spanned!(ty.span()=> #pakke::get_max::<#ty, _, _>(#source, const { #max }, |#source| #get))
-        }
-        None => get,
-    }
-}
-
-pub fn limit(max: Option<&Expr>) -> TokenStream {
-    match max {
-        Some(max) => quote!(::core::option::Option::Some(const { #max })),
-        None => quote!(::core::option::Option::None),
     }
 }
 
@@ -250,28 +217,20 @@ pub fn hide(result: TokenStream, ty: &Type, pakke: &TokenStream) -> TokenStream 
     }
 }
 
-pub fn limits(ty: &Type, max: Option<&Expr>, pakke: &TokenStream) -> TokenStream {
-    match max {
-        Some(max) => {
-            quote!(#pakke::Most::within::<#ty>(#max))
-        }
-        None => quote!(#pakke::Most::of::<#ty>()),
-    }
-}
-
-pub fn limits_as(ty: &Type, wire: &Type, max: Option<&Expr>, pakke: &TokenStream) -> TokenStream {
+pub fn limits_as(ty: &Type, wire: &Type, limit: &Limit, pakke: &TokenStream) -> TokenStream {
     match conversion(ty, wire) {
         Conversion::Value => {
-            let (limits, size) = (limits(wire, max, pakke), size(ty, pakke));
+            let (limits, size) = (limit.most(wire, pakke), size(ty, pakke));
             quote!(#limits.with_memory(#pakke::convert::kept::<#wire>(#size)))
         }
         Conversion::Option(inner, target) => {
-            let limits = limits_as(inner, target, max, pakke);
+            let limits = limits_as(inner, target, &limit.inside_option(), pakke);
             quote!(#limits.optional())
         }
         Conversion::Vec(inner, target) => {
-            let (item, size) = (limits_as(inner, target, None, pakke), size(inner, pakke));
-            let max = match max {
+            let item = limits_as(inner, target, &limit.item(), pakke);
+            let size = size(inner, pakke);
+            let max = match &limit.max_len {
                 Some(max) => quote!(#max),
                 None => quote!(::core::primitive::usize::MAX),
             };

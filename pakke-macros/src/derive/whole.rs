@@ -53,40 +53,38 @@ pub fn expand(
             }
         }
         None => {
-            let limited = options.max_len.is_some();
-            add_whole_bounds(
-                &mut encode_generics,
-                &own,
-                wire,
-                limited,
-                Direction::Encode,
-                pakke,
-            );
-            add_whole_bounds(&mut generics, &own, wire, limited, Direction::Decode, pakke);
+            add_whole_bounds(&mut encode_generics, &own, wire, Direction::Encode, pakke);
+            add_whole_bounds(&mut generics, &own, wire, Direction::Decode, pakke);
         }
     }
 
     let result = quote!(::core::result::Result);
     let itself: Type = parse_quote!(Self);
-    let max = options.max_len.as_ref();
+    let limit = &options.limit;
 
     let sent = convert::encode(&itself, wire, quote!(self), pakke, &tag, &sink);
     let sent = convert::hide(sent, wire, pakke);
     let (setup, value) = convert::keep(wire, quote!(#sent?), pakke, &tag, &sink);
     let put = quote!(<#wire as #pakke::Encode>::put_in(#value, #sink));
-    let put = convert::put_with_max_len(wire, max, put, pakke, &sink);
+    let put = limit.wrap(put, pakke, &sink);
     let put_open = quote!(<#wire as #pakke::Encode>::put_open(#value, #sink));
-    let put_open = convert::put_with_max_len(wire, max, put_open, pakke, &sink);
+    let put_open = limit.wrap(put_open, pakke, &sink);
 
-    let limit = convert::limit(max);
-    let limits = convert::limits_as(&itself, wire, max, pakke);
+    let limits = convert::limits_as(&itself, wire, limit, pakke);
     let label = format!("`{}`", name.unraw());
     let limits = quote!(#limits.named(#label));
 
     let get = convert::read(wire, pakke, &source);
-    let get = convert::get_with_max_len(wire, max, get, pakke, &source);
+    let get = limit.wrap(get, pakke, &source);
     let get_open = quote!(<#wire as #pakke::Pak>::get_open(#source));
-    let get_open = convert::get_with_max_len(wire, max, get_open, pakke, &source);
+    let get_open = limit.wrap(get_open, pakke, &source);
+
+    let limit_check = (!limit.is_empty()).then(|| limit.check(wire, pakke));
+    let (generic_check, limit_check) = match is_generic(wire, &input.generics) {
+        true => (limit_check, None),
+        false => (None, limit_check.map(|check| quote!(const _: () = #check;))),
+    };
+    let limit = limit.optional(pakke);
 
     let read = convert::decode(&itself, wire, quote!(#tag), pakke, &tag, &source);
     let read = convert::hide(read, wire, pakke);
@@ -154,12 +152,14 @@ pub fn expand(
             #(#shown)*
             #secret_check
             #read_checks
+            #limit_check
 
             impl #encode_implementation #pakke::Encode for #own #encode_bounds {
                 type Bytes = #bytes_type;
 
                 const INLINE: ::core::primitive::usize = {
                     #(#generic;)*
+                    #generic_check;
                     #pakke::convert::inline_size(#pakke::opaque_size::<Self>())
                 };
                 // See `copies` in layout.rs.
@@ -185,13 +185,13 @@ pub fn expand(
                 }
 
                 fn wire_shape(#sink: &mut impl #pakke::Shape) {
-                    #sink.limit(#limit);
+                    #pakke::Shape::limit(#sink, #limit);
                     #sink.alias::<#wire>();
                 }
 
                 fn open_shape(#sink: &mut impl #pakke::Shape) {
                     if <#wire as #pakke::Encode>::SECRET {
-                        #sink.limit(#limit);
+                        #pakke::Shape::limit(#sink, #limit);
                         <#wire as #pakke::Encode>::open_shape(#sink);
                     } else {
                         <Self as #pakke::Encode>::wire_shape(#sink);
@@ -322,7 +322,6 @@ pub fn check_secret_declared(
     })
 }
 
-// Check at the derive, otherwise the first decode in another crate can get the error.
 pub fn check_read<'a>(
     fields: impl IntoIterator<Item = &'a Type>,
     generics: &Generics,
@@ -441,7 +440,6 @@ pub fn named<'a>(ty: &'a Type, found: &mut Vec<&'a Type>) {
     }
 }
 
-// Stick to known types. In Foo<N> we can't tell if N is a type or a const.
 fn container_arity(name: &Ident) -> Option<usize> {
     match name.to_string().as_str() {
         "str" | "Path" | "PathBuf" | "ArrayString" => Some(0),

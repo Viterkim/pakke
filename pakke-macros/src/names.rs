@@ -8,7 +8,6 @@ use syn::{DeriveInput, Ident, Lifetime};
 
 pub struct Names {
     reserved: HashSet<String>,
-    // Macro expansions can introduce names we can't see here.
     suffix: Option<String>,
 }
 impl Names {

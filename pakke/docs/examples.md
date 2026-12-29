@@ -47,6 +47,26 @@ struct Joined<'a> {
 
 Plain `&str` and `&[Player]` fields only work for sending. Decode into a struct with `String` and `Vec<Player>` in the same order (same struct name if you compare shapes).
 
+## Send the same message again
+
+Pack the command once. Clones of `PakBytes` share the buffer.
+
+```rust
+use pakke::PakBytes;
+
+#[derive(Pak)]
+struct Request {
+    id: u32,
+    #[pak(max_len = 4096)]
+    command: PakBytes<Command>,
+}
+
+let command = PakBytes::encode(&command)?;
+let request = Request { id, command: command.clone() };
+```
+
+`pakke::protocol::<Request>()` includes `Command`, but `command` can hold up to 4,096 bytes of garbage. `request.command.decode()?` checks the command and its limits.
+
 ## Reuse a buffer
 
 ```rust
@@ -60,7 +80,7 @@ for positions in updates {
 }
 ```
 
-`encode_into` keeps the original contents on error. Leave about 100 bytes spare to avoid growing the buffer.
+If encoding fails, `encode_into` leaves your buffer as it was. While packing a list it can temporarily hold both copies in the buffer.
 
 ## Types from other crates
 
@@ -154,7 +174,9 @@ impl Pak for Volume {
 
 `assert_shape` only sees the full module path and `VERSION` for a handwritten type. Bump `VERSION` whenever you change the format (including the types inside yours).
 
-If you want a test for the bytes themselves
+If you call `pakke::encode` inside `encode_data`, leave room in `max_len`. A `Vec` around your type can pack it worse than it packs alone.
+
+`assert_bytes` catches changes to the bytes themselves.
 
 ```rust
 pakke::assert_bytes("volume.txt", &Volume(0.5));
@@ -259,7 +281,9 @@ for row in rows {
 }
 ```
 
-If you're rewriting the table, `old.convert(&row)?` returns `(bytes, changes)`. Save the new shape along with the rows (you can skip rewriting them if `old.is_current()`).
+`old.convert(&row)?` returns `(bytes, changes)`. Save the new shape with the converted rows.
+
+`old.is_current()` means you can skip rewriting. A stricter `check` can reject a row without changing its shape, so keep using `old.decode` or `old.convert` for `#[pak(reset)]`.
 
 ## max_len
 
@@ -275,9 +299,27 @@ struct Layout {
 
 `max_items` limits all the lists, maps and sets together (a few bytes can decode to 2 million empty items). Use `max_len` for `Vec<u8>`, byte buffers don't count.
 
+Limit each string with `item(max_len = 32)`. Use `key` and `value` for maps.
+
+```rust
+#[derive(Pak)]
+struct Room {
+    #[pak(max_len = 10, item(max_len = 32))] // 10 tags of 32 bytes
+    tags: Vec<String>,
+    #[pak(key(max_len = 32), value(item(max_len = 4_096)))]
+    drawings: HashMap<String, Vec<Vec<u8>>>,
+    #[pak(max_len = 64, item(1(max_len = 200)))] // 1 is the Vec<Person>
+    members: Option<Arc<Vec<(u64, Vec<Person>)>>>,
+    #[pak(max_len = 200)] // The text in the Err
+    ended: Result<(), String>,
+}
+```
+
 If you send a `Vec<Layout>` only the 32 byte limit on `name` applies. Put the message limits on a struct around the `Vec`.
 
 Use `pakke::max_len::<Layout>()` for your buffer size. It won't compile unless you limit the whole message or pakke can work it out from the fields. If you have the value, `pakke::encoded_len(&layout)?` is the exact size.
+
+`pakke::longest_len(&message)?` counts numbers at their widest and strings at their `max_len` (current byte length without a limit). Put the next row in the list before asking if it fits. Padding and handwritten encoders can put you over the estimate.
 
 ## Secrets
 
@@ -315,12 +357,16 @@ Don't derive `Debug` on `Key`, it'll print the key.
 
 ## Sign or hash a value
 
-If you're signing the bytes use a `BTreeMap`. The same entries in a `HashMap` can come out in a different order.
+Send with `encode`. Its bytes can change between versions. Sign or hash `pakke::encode_to_sign(&value)?` on both sides.
+
+`encode_to_sign` rejects `HashMap` and `HashSet` because order can change. Use `BTreeMap` or `BTreeSet`. It rejects `SystemTime` because Windows rounds it. Use the `Duration` since `UNIX_EPOCH`.
+
+The type isn't in the bytes, so sign `("invite", &invite)` when one key signs different things.
 
 ## no_std
 
 ```toml
-pakke = { version = "0.0.3", default-features = false, features = ["macros"] }
+pakke = { version = "0.0.4", default-features = false, features = ["macros"] }
 ```
 
-You still need `alloc`. On a small chip you can run out of stack before pakke hits its limit of 128 levels, so don't decode recursive types from untrusted input there.
+You need `alloc`. Don't decode untrusted recursive data on a small chip, you can run out of stack before 128 levels. Encoding a recursive value with handwritten types can use far more memory than the value itself.

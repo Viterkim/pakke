@@ -2,11 +2,13 @@ pub mod column;
 pub mod pack;
 pub mod plan;
 pub mod read;
+pub mod rows;
+pub mod varints;
 pub mod write;
 
 pub use pack::Lane;
 
-use crate::{Encode, PakError, PakReason};
+use crate::{Encode, Number, PakError, PakReason};
 
 pub type Unit = [u64; 8];
 pub const BLOCK: usize = 64;
@@ -183,12 +185,27 @@ impl Kind {
         self.bytes as usize
     }
 
+    pub const fn rows_size(self, count: usize) -> Option<usize> {
+        match self.what {
+            What::Bits => Some(count.div_ceil(8)),
+            What::Bytes => Some(count * (64 - self.span.leading_zeros() as usize) / 8),
+            What::HighHalf | What::Nothing => Some(0),
+            What::Number | What::Variant | What::Bool | What::Char => {
+                if self.is_float || self.bytes == 1 {
+                    Some(count * self.bytes as usize)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     #[cold]
     pub fn refuse(self, got: u64) -> PakError {
         let msg = match self.what {
-            What::Number => "number out of range",
+            What::Number | What::Bytes | What::HighHalf => "number out of range",
             What::Variant => "unknown variant",
-            What::Bool => "a bool is 0 or 1",
+            What::Bool | What::Bits | What::Nothing => "a bool is 0 or 1",
             What::Char => "not a char",
         };
         PakError::invalid(msg, Some(got))
@@ -209,6 +226,10 @@ pub enum What {
     Variant,
     Bool,
     Char,
+    Bits,
+    Nothing,
+    Bytes,
+    HighHalf,
 }
 
 pub const CHUNK: usize = 4096;
@@ -223,7 +244,6 @@ pub const GROUP_MEMORY: usize = 8;
 pub const VARIANT_MEMORY: usize = 8;
 pub const UNIT_MEMORY: usize = 2 * size_of::<Unit>();
 
-// A length that doesn't fit a usize is also longer than the message.
 pub fn length(length: u64) -> Result<usize, PakError> {
     usize::try_from(length).map_err(|_| PakReason::Truncated.into())
 }
@@ -240,8 +260,14 @@ pub fn array_columns<T: Encode>(count: usize, walk: &mut dyn Walk) {
         return byte_columns(count, walk);
     }
     if T::SLOTS.fits_row(count) {
-        for _ in 0..count {
-            T::columns(walk);
+        for index in 0..count {
+            match T::BITS {
+                true if index % 8 != 0 => walk.number(Kind {
+                    what: What::Nothing,
+                    ..bool::KIND
+                }),
+                _ => T::columns(walk),
+            }
         }
         return;
     }
@@ -255,6 +281,7 @@ pub fn byte_columns(count: usize, walk: &mut dyn Walk) {
             for remaining in (1..=count).rev().step_by(8) {
                 walk.number(Kind {
                     bytes: 8,
+                    what: What::Bytes,
                     ..Kind::unsigned(remaining.min(8) as u8)
                 });
             }
@@ -270,6 +297,8 @@ pub struct Group {
     pub item: usize,
     pub levels: usize,
     pub counts: bool,
+    pub is_entries: bool,
+    pub packs_from: usize,
 }
 impl Group {
     pub const fn boxed<T: Encode>() -> Self {
@@ -287,12 +316,15 @@ impl Group {
             item,
             levels: crate::levels::<T>(),
             counts: !T::BYTE,
+            is_entries: false,
+            packs_from: T::MIN_ROWS,
         }
     }
 
     pub const fn entries<T: Encode>(item: usize) -> Self {
         Self {
             counts: true,
+            is_entries: true,
             ..Self::list::<T>(item)
         }
     }
@@ -304,6 +336,8 @@ impl Group {
             item: 0,
             levels: 0,
             counts: false,
+            is_entries: false,
+            packs_from: usize::MAX,
         }
     }
 
@@ -335,12 +369,14 @@ pub trait Walk {
     fn repeat(&mut self, count: usize, items: Group);
 }
 
-// Column headers 0..=64 are bit widths. The rest start here.
 pub const BASE: u8 = 65;
+// A base with 64 bits is never valid.
+pub const VARINTS: u8 = BASE + 64;
 pub const STEP: u8 = 130;
 pub const FIVE: u8 = 195;
 pub const THREE: u8 = 197;
 pub const PATCH: u8 = 199;
+pub const APART: u8 = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -348,6 +384,7 @@ pub enum Mode {
     Steps,
     Digits { radix: u8, each: u8 },
     Patched { extra: u8 },
+    Varints,
 }
 impl Mode {
     pub const FIVE: Self = Self::Digits { radix: 3, each: 5 };
@@ -363,6 +400,7 @@ impl Mode {
                 let each = usize::from(each);
                 Some(count / BLOCK * BLOCK.div_ceil(each) + (count % BLOCK).div_ceil(each))
             }
+            Self::Varints => None,
         }
     }
 }

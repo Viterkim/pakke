@@ -323,7 +323,6 @@ fn group_rows(tags: &Lanes<'_>, variants: usize, rows: usize) -> Result<Groups, 
         return Ok(counts.filter(|&(_, rows)| rows > 0).collect());
     }
 
-    // Don't allocate a counter per possible variant for a single row.
     let mut tags = tags.clone();
     let mut counts = BTreeMap::new();
     for _ in 0..rows {

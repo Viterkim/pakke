@@ -1,13 +1,18 @@
 #[cfg(feature = "zeroize")]
 pub use super::buffer::Buffer;
 use super::{
-    CALL_MEMORY, Encode, Entry, FREE_MEMORY, ITEMS, MEMORY_PER_BYTE, Number, PADDING, PakError,
-    PakReason, SentBytes, Sink, Slots, WHOLE, Writer, allowed, deeper, levels, own_levels, slot,
+    CALL_MEMORY, Encode, Entry, FREE_MEMORY, FitsIn, ITEMS, Limited, Limits, Longest,
+    MEMORY_PER_BYTE, MessageMax, Number, PADDING, PakError, PakReason, SentBytes, Sink, Slots,
+    Weight, Writer, deeper, levels,
+    limits::part_of_rows,
+    own_levels, slot,
     table::{
         self, Columns, TABLE_MEMORY,
-        plan::{Blocks, write_numbers},
-        write::Table,
+        plan::{Blocks, SPLITS, write_list},
+        write::{At, How, Table, Used},
     },
+    weigh::seen,
+    within,
 };
 use alloc::{string::String, vec::Vec};
 #[cfg(feature = "std")]
@@ -31,9 +36,52 @@ pub fn encode<T: Message + ?Sized>(value: &T) -> Result<T::Sent, (PakError, Stri
     }
 }
 
+/// Use this on both ends to sign or hash a value. The bytes stay the same across versions of pakke.
+///
+/// Send the value with [`encode`]. How it packs lists can change between versions.
+/// The bytes you sign skip the message type's `max_len` and `max_items` and have no padding,
+/// so [`decode`](crate::decode()) can reject them for size or memory use.
+///
+/// A `HashMap` or `HashSet` can come out in a different order and a `SystemTime` can lose precision,
+/// so all three are errors. Floats count bit by bit, so `-0.0` isn't `0.0` and two NaNs can differ.
+///
+/// An [`encode`] inside your own `impl Encode` uses the signing format only with `std`.
+/// It checks the inner message's limits either way.
+///
+/// Your type isn't in the bytes, so sign a tuple like `("invite", &invite)` if a key signs different things.
+#[track_caller]
+pub fn encode_to_sign<T: Message + ?Sized>(value: &T) -> Result<T::Sent, (PakError, String)> {
+    let mut writer = Writer::new(Buffer::with_capacity(value.first_capacity()), 0);
+    writer.effort = Effort::Rows;
+    writer.signing = true;
+
+    match encode_with(value, writer) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => Err(error.reported("encode_to_sign", type_name::<T>())),
+    }
+}
+
 #[inline]
 pub fn encode_sent<T: Message + ?Sized>(value: &T) -> Result<T::Sent, PakError> {
-    let mut writer = Writer::new(Buffer::with_capacity(value.first_capacity()), 0);
+    let writer = Writer::new(Buffer::with_capacity(value.first_capacity()), 0);
+    encode_with(value, writer)
+}
+
+/// Keep secrets out of `header`. The first reserve can leave an unwiped copy.
+pub fn encode_after<T: Message + ?Sized>(
+    mut header: Vec<u8>,
+    value: &T,
+) -> Result<T::Sent, PakError> {
+    let start = header.len();
+    header.reserve(value.first_capacity());
+
+    #[cfg(feature = "zeroize")]
+    let header = Buffer::after(header);
+    encode_with(value, Writer::new(header, start))
+}
+
+#[inline]
+fn encode_with<T: Message + ?Sized>(value: &T, mut writer: Writer) -> Result<T::Sent, PakError> {
     encode_or_undo(value, &mut writer)?;
 
     #[cfg(feature = "zeroize")]
@@ -61,11 +109,10 @@ fn undeclared_secret() -> PakError {
 /// Appends a message to `bytes`. On error you keep the original contents.
 /// Call `bytes.clear()` between messages to reuse the allocation. For secrets use `PakSecretBytes`.
 ///
-/// Leave about 100 bytes spare for packing to avoid growing the buffer. Long lists of structs
-/// need temporary buffers.
+/// Packing a list can use more space than the final message. Long lists of structs need temporary buffers.
 #[track_caller]
-pub fn encode_into<T: Message + ?Sized>(
-    bytes: &mut T::Sent,
+pub fn encode_into<T: Message<Sent: FitsIn<B>> + ?Sized, B: SentBytes>(
+    bytes: &mut B,
     value: &T,
 ) -> Result<(), (PakError, String)> {
     let bytes = bytes.as_vec();
@@ -95,10 +142,18 @@ pub fn encode_into<T: Message + ?Sized>(
 /// How many bytes [`encode`] would write. Checks the same limits.
 #[track_caller]
 pub fn encoded_len<T: Message + ?Sized>(value: &T) -> Result<usize, (PakError, String)> {
+    measured::<T>("encoded_len", |writer| value.encode_root(writer))
+}
+
+#[track_caller]
+pub fn measured<T: Message + ?Sized>(
+    operation: &'static str,
+    put: impl FnOnce(&mut Writer) -> Result<(), PakError>,
+) -> Result<usize, (PakError, String)> {
     let measured = without_memory_charge(|| -> Result<_, PakError> {
         let mut writer = Writer::new(Buffer::default(), 0);
         writer.count_only = true;
-        encode_or_undo(value, &mut writer)?;
+        or_undo(&mut writer, put)?;
         #[cfg(feature = "zeroize")]
         if writer.has_undeclared_secret::<T>() {
             return Err(undeclared_secret());
@@ -107,7 +162,7 @@ pub fn encoded_len<T: Message + ?Sized>(value: &T) -> Result<usize, (PakError, S
     });
     match measured {
         Ok(length) => Ok(length),
-        Err(error) => Err(error.reported("encoded_len", type_name::<T>())),
+        Err(error) => Err(error.reported(operation, type_name::<T>())),
     }
 }
 
@@ -133,10 +188,11 @@ pub fn encode_trusted<T: Message + ?Sized>(
 #[cfg(feature = "std")]
 #[track_caller]
 pub fn encode_through<T: Encode>(
+    max: MessageMax,
     put: impl FnMut(&mut Writer) -> Result<(), PakError>,
 ) -> Result<Vec<u8>, (PakError, String)> {
     let mut writer = Writer::new(Buffer::default(), 0);
-    if let Err(error) = or_undo(&mut writer, |writer| encode_limited::<T>(writer, put)) {
+    if let Err(error) = or_undo(&mut writer, |writer| encode_limited::<T>(writer, max, put)) {
         return Err(error.reported("encode", type_name::<T>()));
     }
 
@@ -161,6 +217,9 @@ pub trait Message: sealed::Sealed {
 
     #[doc(hidden)]
     fn encode_root(&self, writer: &mut Writer) -> Result<(), PakError>;
+
+    #[doc(hidden)]
+    fn longest_root(&self, writer: &mut Writer) -> Result<(), PakError>;
 }
 mod sealed {
     pub trait Sealed {}
@@ -179,7 +238,14 @@ impl<T: Encode> Message for T {
 
     #[inline]
     fn encode_root(&self, writer: &mut Writer) -> Result<(), PakError> {
-        encode_limited::<T>(writer, |writer| self.put_in(writer))
+        encode_limited::<T>(writer, self.message_max(), |writer| self.put_in(writer))
+    }
+
+    fn longest_root(&self, writer: &mut Writer) -> Result<(), PakError> {
+        let levels = const { own_levels::<T>() };
+        encode_once(writer, levels, &mut |writer| {
+            self.put_in(&mut Longest { writer })
+        })
     }
 }
 impl<T: Encode> Message for [T] {
@@ -192,6 +258,10 @@ impl<T: Encode> Message for [T] {
     fn encode_root(&self, writer: &mut Writer) -> Result<(), PakError> {
         Message::encode_root(&self, writer)
     }
+
+    fn longest_root(&self, writer: &mut Writer) -> Result<(), PakError> {
+        Message::longest_root(&self, writer)
+    }
 }
 impl Message for str {
     type Sent = Vec<u8>;
@@ -202,6 +272,10 @@ impl Message for str {
 
     fn encode_root(&self, writer: &mut Writer) -> Result<(), PakError> {
         Message::encode_root(&self, writer)
+    }
+
+    fn longest_root(&self, writer: &mut Writer) -> Result<(), PakError> {
+        Message::longest_root(&self, writer)
     }
 }
 
@@ -245,24 +319,38 @@ impl Drop for Output<'_> {
 #[inline]
 fn encode_limited<T: Encode>(
     writer: &mut Writer,
+    max: MessageMax,
     mut put: impl FnMut(&mut Writer) -> Result<(), PakError>,
 ) -> Result<(), PakError> {
     let levels = const { own_levels::<T>() };
-    match encode_once(writer, levels, &mut put) {
-        Err(error) if error.is_too_long() => {
-            writer.undo();
-            writer.plain = true;
-            encode_once(writer, levels, &mut put)?;
-        }
-        result => result?,
+    if writer.signing {
+        return encode_once(writer, levels, &mut put);
     }
 
-    if const { T::MAX_BYTES < usize::MAX || T::MAX_ITEMS < usize::MAX } {
-        let items = usize::try_from(writer.items).unwrap_or(usize::MAX);
-        allowed(writer.position(), T::MAX_BYTES, WHOLE)?;
-        allowed(items, T::MAX_ITEMS, ITEMS)?;
+    writer.max_bytes = max.bytes;
+    let mut result = encode_once(writer, levels, &mut put);
+    if let Err(error) = &result
+        && error.is_too_long()
+    {
+        writer.undo();
+        writer.effort = Effort::Rows;
+        result = encode_once(writer, levels, &mut put);
     }
-    Ok(())
+
+    if let Err(error) = result {
+        return Err(match writer.is_over && error.is_over() {
+            true => PakReason::MessageTooLong { max: max.bytes }.into(),
+            false => error,
+        });
+    }
+    if writer.trusted {
+        return Ok(());
+    }
+    if writer.position() > max.bytes {
+        return Err(PakReason::MessageTooLong { max: max.bytes }.into());
+    }
+    let items = usize::try_from(writer.items).unwrap_or(usize::MAX);
+    within(items, max.items, ITEMS)
 }
 
 #[inline]
@@ -303,8 +391,10 @@ fn encode_once(
 struct Outer {
     depth: Cell<usize>,
     memory: Cell<u64>,
+    longer: Cell<usize>,
     secret: Cell<bool>,
     trusted: Cell<bool>,
+    rules: Cell<Rules>,
     #[cfg(feature = "zeroize")]
     nested_secret: Cell<bool>,
 }
@@ -316,8 +406,10 @@ std::thread_local! {
         Outer {
             depth: Cell::new(IDLE),
             memory: Cell::new(0),
+            longer: Cell::new(0),
             secret: Cell::new(false),
             trusted: Cell::new(false),
+            rules: Cell::new(Rules::NONE),
             #[cfg(feature = "zeroize")]
             nested_secret: Cell::new(false),
         }
@@ -331,10 +423,13 @@ pub fn trusting<R>(run: impl FnOnce() -> R) -> R {
 
 fn without_memory_charge<R>(run: impl FnOnce() -> R) -> R {
     #[cfg(feature = "std")]
-    let before = OUTER.with(|outer| outer.memory.get());
+    let before = OUTER.with(|outer| (outer.memory.get(), outer.longer.get()));
     let result = run();
     #[cfg(feature = "std")]
-    OUTER.with(|outer| outer.memory.set(before));
+    OUTER.with(|outer| {
+        outer.memory.set(before.0);
+        outer.longer.set(before.1);
+    });
     result
 }
 
@@ -358,6 +453,9 @@ fn start_nested(writer: &mut Writer, levels: usize) -> Result<(), PakError> {
 
         writer.depth = deeper(outer.depth.get(), levels)?;
         writer.secret = outer.secret.get();
+        let rules = outer.rules.get();
+        writer.signing |= rules.signing;
+        writer.effort = writer.effort.min(rules.effort);
         Ok(())
     })
 }
@@ -386,20 +484,29 @@ pub fn propagate_secret(_outer_secret: bool) -> bool {
 
 #[cfg(feature = "std")]
 #[inline]
-pub fn foreign<R>(depth: usize, secret: bool, run: impl FnOnce() -> R) -> (R, u64) {
+pub fn foreign<R>(
+    depth: usize,
+    secret: bool,
+    rules: Rules,
+    run: impl FnOnce() -> R,
+) -> (R, Nested) {
     struct Restore<'a> {
         outer: &'a Outer,
         depth: usize,
         memory: u64,
+        longer: usize,
         secret: bool,
         trusted: bool,
+        rules: Rules,
     }
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
             self.outer.depth.set(self.depth);
             self.outer.memory.set(self.memory);
+            self.outer.longer.set(self.longer);
             self.outer.secret.set(self.secret);
             self.outer.trusted.set(self.trusted);
+            self.outer.rules.set(self.rules);
         }
     }
 
@@ -408,25 +515,118 @@ pub fn foreign<R>(depth: usize, secret: bool, run: impl FnOnce() -> R) -> (R, u6
             outer,
             depth: outer.depth.replace(depth),
             memory: outer.memory.replace(0),
+            longer: outer.longer.replace(0),
             secret: outer.secret.get(),
             trusted: outer.trusted.get(),
+            rules: outer.rules.replace(rules),
         };
         outer.secret.set(secret || restore.secret);
 
         let result = run();
-        (result, outer.memory.get())
+        let nested = Nested {
+            memory: outer.memory.get(),
+            longer: outer.longer.get(),
+        };
+        (result, nested)
     })
 }
 #[cfg(not(feature = "std"))]
 #[inline]
-pub fn foreign<R>(_: usize, _: bool, run: impl FnOnce() -> R) -> (R, u64) {
-    (run(), 0)
+pub fn foreign<R>(_: usize, _: bool, _: Rules, run: impl FnOnce() -> R) -> (R, Nested) {
+    (run(), Nested::default())
 }
 
 const NOT_OPEN: usize = usize::MAX;
 
-const LARGE_ROW: usize = 1024;
+const ROWS_PER_CHECK: usize = 256;
+const MANY_ITEMS: usize = 256;
+const TOO_MANY_ITEMS: usize = 4096;
 const RESERVE_AHEAD: usize = 16 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Packing {
+    Table,
+    Rows,
+    FewItems,
+}
+
+/// Never retry a list at the same effort. Trying both rows and a table doubles the work
+/// at each level, and the sender picks the depth. See `MOST_WRITES`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effort {
+    #[default]
+    Rows,
+    Once,
+    Compare,
+    Alone,
+}
+impl Effort {
+    pub fn in_table(self) -> Self {
+        match self {
+            Self::Rows => Self::Rows,
+            Self::Once | Self::Compare => Self::Once,
+            Self::Alone => Self::Compare,
+        }
+    }
+}
+#[cfg(test)]
+pub const MOST_WRITES: usize = 4;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub struct Rules {
+    pub effort: Effort,
+    pub signing: bool,
+}
+impl Rules {
+    pub const NONE: Self = Self {
+        effort: Effort::Alone,
+        signing: false,
+    };
+}
+
+#[derive(Default)]
+pub struct Nested {
+    pub memory: u64,
+    pub longer: usize,
+}
+
+#[derive(Default)]
+pub struct ListSizes {
+    pub in_rows: usize,
+    pub alone: [usize; SPLITS],
+    pub has_streams: bool,
+    pub runs_code: bool,
+    pub is_sparse: bool,
+    pub chunks: usize,
+}
+impl ListSizes {
+    pub fn add(&mut self, bytes: usize) {
+        self.in_rows += bytes;
+        for alone in &mut self.alone {
+            *alone += bytes;
+        }
+    }
+}
+
+pub struct Spare {
+    pub columns: Columns,
+    pub count_only: bool,
+    pub table: Table,
+}
+
+type Put<'a> = &'a mut dyn FnMut(&mut Writer) -> Result<(), PakError>;
+
+struct Mark {
+    position: usize,
+    bytes: usize,
+    skipped: usize,
+    memory: u64,
+    items: u64,
+    tables: usize,
+    #[cfg(feature = "zeroize")]
+    marks: super::buffer::Marks,
+}
 
 pub const fn length_of(value: u64) -> usize {
     (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
@@ -479,12 +679,20 @@ impl Writer {
             tables: 0,
             depth: 0,
             secret: false,
-            plain: false,
+            effort: Effort::Alone,
+            longer: 0,
+            skips: 0,
+            signing: false,
+            longest: false,
             trusted: false,
             count_only: false,
             skipped: 0,
-            sampling: false,
-            max_len: usize::MAX,
+            limits: None,
+            max_bytes: usize::MAX,
+            is_over: false,
+            sizes: ListSizes::default(),
+            has_few_items: false,
+            spare: None,
         }
     }
 
@@ -505,6 +713,7 @@ impl Writer {
         self.memory = 0;
         self.items = 0;
         self.tables = 0;
+        self.is_over = false;
         self.restore_outer();
     }
 
@@ -521,7 +730,6 @@ impl Writer {
         });
     }
 
-    // Pad the message until the decoder has enough memory budget.
     #[cold]
     #[inline(never)]
     fn pad_for_memory(&mut self) -> Result<(), PakError> {
@@ -539,11 +747,13 @@ impl Writer {
             #[cfg(feature = "zeroize")]
             let memory = memory.max(outer.nested_secret.get().into());
             outer.memory.set(outer.memory.get().saturating_add(memory));
+            outer.longer.set(outer.longer.get() + self.longer);
         });
 
         let end = self.start.saturating_add(needed as usize);
         let length = self.bytes.len() + self.skipped;
-        if end <= length {
+        // Padding depends on Rust type sizes, so signing it would break across platforms.
+        if end <= length || self.signing {
             return Ok(());
         }
 
@@ -570,7 +780,7 @@ impl Writer {
     #[cfg(feature = "zeroize")]
     #[inline]
     fn has_undeclared_secret<T: Message + ?Sized>(&self) -> bool {
-        !T::Sent::SECRET && self.bytes.is_secret() && !self.secret
+        !<T::Sent as SentBytes>::SECRET && self.bytes.is_secret() && !self.secret
     }
 
     #[cfg(feature = "zeroize")]
@@ -587,10 +797,11 @@ impl Writer {
             self.mark_secret();
         }
         self.deeper::<T>(|writer| {
-            let (depth, secret) = (writer.depth, writer.secret);
-            let (result, memory) = foreign(depth, secret, || value.encode_data(writer));
-            if memory > 0 {
-                writer.charge_nested(memory);
+            let (depth, secret, rules) = (writer.depth, writer.secret, writer.rules());
+            let (result, nested) = foreign(depth, secret, rules, || value.encode_data(writer));
+            writer.longer += nested.longer;
+            if nested.memory > 0 {
+                writer.charge_nested(nested.memory);
             }
             result
         })
@@ -627,7 +838,6 @@ impl Writer {
         }
     }
 
-    // One byte after a long string could double the buffer.
     pub(super) fn reserve(&mut self, count: usize) {
         if count > self.bytes.capacity() - self.bytes.len() {
             self.bytes.reserve(count + 32);
@@ -671,6 +881,15 @@ impl Writer {
     }
 
     #[inline]
+    fn rows<Row: Encode>(
+        &mut self,
+        put: impl FnOnce(&mut Self) -> Result<(), PakError>,
+    ) -> Result<(), PakError> {
+        let put = part_of_rows!(Row, self, self.deeper::<Row>(put));
+        put.map_err(PakError::in_item::<Row>)
+    }
+
+    #[inline]
     fn deeper<T: Encode>(
         &mut self,
         put: impl FnOnce(&mut Self) -> Result<(), PakError>,
@@ -685,7 +904,7 @@ impl Writer {
 
     // A table would keep a copy of the secret.
     pub(super) fn packs<T: Encode>(&self, count: usize) -> bool {
-        count >= T::MIN_ROWS && !self.plain && !self.secret
+        count >= T::MIN_ROWS && self.effort > Effort::Rows && !self.secret
     }
 
     #[inline]
@@ -697,61 +916,235 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn rows<T: Encode>(&mut self, values: &[T]) -> Result<(), PakError> {
-        if self.packs::<T>(values.len()) && !self.has_large_rows(values)? {
-            return self.table_rows(values);
+    pub(super) fn put_rows<T: Encode>(&mut self, values: &[T]) -> Result<(), PakError> {
+        match self.packing(values) {
+            Packing::Table => self.table_rows(values),
+            Packing::Rows if self.packs::<T>(values.len()) => {
+                self.skipping(|writer| writer.write_rows(values))
+            }
+            Packing::Rows => self.write_rows(values),
+            Packing::FewItems => self.few_items(|writer| writer.write_rows(values)),
+        }
+    }
+
+    pub(super) fn packing<T: Encode>(&self, values: &[T]) -> Packing {
+        let is_long = self.packs::<T>(values.len());
+        if const { T::SLOTS.groups == 0 } {
+            return if is_long {
+                Packing::Table
+            } else {
+                Packing::Rows
+            };
+        }
+        let is_second = self.effort < Effort::Alone;
+        let stays = values.len() < 2 || self.has_few_items || is_second || self.secret;
+        if !is_long && stays || self.skips > 0 || self.effort == Effort::Once {
+            return Packing::Rows;
         }
 
+        let (mut are_large, mut has_more, mut items) = (true, false, values.len());
+        for value in values {
+            let mut weight = Weight::row::<T>(match is_long {
+                true => MANY_ITEMS,
+                false => TOO_MANY_ITEMS - items,
+            });
+            value.weigh(&mut weight);
+            are_large &= weight.is_large();
+            has_more |= weight.has_more;
+            items += weight.items;
+
+            if is_long && !are_large {
+                return Packing::Table;
+            }
+            if !is_long && items >= TOO_MANY_ITEMS {
+                return Packing::Rows;
+            }
+        }
+        if !is_long && items < MANY_ITEMS {
+            return match has_more {
+                true => Packing::Rows,
+                false => Packing::FewItems,
+            };
+        }
+        match are_large {
+            true => Packing::Rows,
+            false => Packing::Table,
+        }
+    }
+
+    pub(super) fn few_items<R>(&mut self, put: impl FnOnce(&mut Self) -> R) -> R {
+        self.has_few_items = true;
+        let result = put(self);
+        self.has_few_items = false;
+        result
+    }
+
+    fn skipping<R>(&mut self, put: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.skips;
+        self.skips = outer.saturating_sub(1);
+        let result = put(self);
+        self.skips = outer;
+        result
+    }
+
+    fn write_rows<T: Encode>(&mut self, values: &[T]) -> Result<(), PakError> {
         self.count(values.len(), false)?;
+        seen(values.len());
         let Some((first, more)) = values.split_first() else {
             return Ok(());
         };
         let start = self.bytes.len();
         first.put_in(self)?;
         self.reserve_rows(start, more.len());
-        more.iter().try_for_each(|value| value.put_in(self))
+        if more.len() < ROWS_PER_CHECK {
+            return more.iter().try_for_each(|value| value.put_in(self));
+        }
+        for values in more.chunks(ROWS_PER_CHECK) {
+            values.iter().try_for_each(|value| value.put_in(self))?;
+            self.check_bytes()?;
+        }
+        Ok(())
     }
 
-    fn has_large_rows<T: Encode>(&mut self, values: &[T]) -> Result<bool, PakError> {
-        if const { T::SLOTS.groups == 0 || T::SLOTS.streams > 0 } {
-            return Ok(false);
+    #[inline]
+    fn check_bytes(&mut self) -> Result<(), PakError> {
+        if self.position() > self.max_bytes {
+            return self.over();
         }
-        // Measuring nested lists again doubles the work at each level.
-        if self.sampling {
-            return Ok(false);
-        }
+        Ok(())
+    }
 
-        // `widen` would move the bytes under `measure_row` and we'd truncate at the wrong offset.
+    #[cold]
+    fn over(&mut self) -> Result<(), PakError> {
+        if is_trusted() {
+            return Ok(());
+        }
+        self.is_over = true;
+        Err(PakReason::MessageTooLong {
+            max: self.max_bytes,
+        }
+        .into())
+    }
+
+    fn rules(&self) -> Rules {
+        Rules {
+            effort: self.effort,
+            signing: self.signing,
+        }
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            position: self.position(),
+            bytes: self.bytes.len(),
+            skipped: self.skipped,
+            memory: self.memory,
+            items: self.items,
+            tables: self.tables,
+            #[cfg(feature = "zeroize")]
+            marks: self.bytes.marks(),
+        }
+    }
+
+    fn rewind(&mut self, to: &Mark) {
+        self.bytes.truncate(to.bytes);
+        #[cfg(feature = "zeroize")]
+        self.bytes.restore_marks(to.marks);
+        self.skipped = to.skipped;
+        (self.memory, self.items, self.tables) = (to.memory, to.items, to.tables);
+    }
+
+    fn cut(&mut self, from: &Mark, to: &Mark) {
+        #[cfg(feature = "zeroize")]
+        self.bytes.cut(from.bytes, to.bytes, &from.marks, &to.marks);
+        #[cfg(not(feature = "zeroize"))]
+        self.bytes.drain(from.bytes..to.bytes);
+        self.skipped -= to.skipped - from.skipped;
+    }
+
+    fn shorter(&mut self, count: usize, pack: Put<'_>, rows: Put<'_>) -> Result<(), PakError> {
+        // `widen` would move the bytes and we'd cut at the wrong offset.
         let open = mem::replace(&mut self.open, NOT_OPEN);
-        self.sampling = true;
-        let sample = [values.first(), values.get(values.len() / 2), values.last()];
-        let mut result = Ok(true);
-        for value in sample.into_iter().flatten() {
-            result = self.measure_row(value).map(|length| length >= LARGE_ROW);
-            if !matches!(result, Ok(true)) {
-                break;
-            }
-        }
+        let max_bytes = mem::replace(&mut self.max_bytes, usize::MAX);
+        let result = self.write_shorter(count, pack, rows);
+        (self.open, self.max_bytes) = (open, max_bytes);
 
-        self.sampling = false;
-        self.open = open;
-        result
+        result?;
+        self.check_bytes()
     }
 
-    fn measure_row<T: Encode>(&mut self, value: &T) -> Result<usize, PakError> {
-        let (start, skipped) = (self.bytes.len(), self.skipped);
-        let (memory, items, tables) = (self.memory, self.items, self.tables);
-        #[cfg(feature = "zeroize")]
-        let marks = self.bytes.marks();
+    fn write_shorter(
+        &mut self,
+        count: usize,
+        pack: Put<'_>,
+        rows: Put<'_>,
+    ) -> Result<(), PakError> {
+        let before = self.mark();
+        let outer = mem::take(&mut self.sizes);
+        let packed = pack(self);
+        let sizes = mem::replace(&mut self.sizes, outer);
+        if sizes.is_sparse {
+            self.rewind(&before);
+            return self.with_effort(self.effort.in_table(), rows);
+        }
+        packed?;
 
-        let written = value.put_in(self);
-        let length = self.bytes.len() - start + (self.skipped - skipped);
-        self.bytes.truncate(start);
-        #[cfg(feature = "zeroize")]
-        self.bytes.restore_marks(marks);
-        self.skipped = skipped;
-        (self.memory, self.items, self.tables) = (memory, items, tables);
-        written.map(|()| length)
+        // Without thread locals a nested `encode` starts at full effort on every retry.
+        if cfg!(not(feature = "std")) && sizes.runs_code {
+            return Ok(());
+        }
+
+        let size = self.position() - before.position;
+        let with_count = length_of(2 * count as u64);
+        let in_rows = sizes.in_rows + with_count;
+        let (skips, alone) = (0..)
+            .zip(sizes.alone)
+            .min_by_key(|&(_, size)| size)
+            .unwrap_or((0, usize::MAX));
+        let packs_alone = self.effort == Effort::Alone
+            && !sizes.has_streams
+            && alone + with_count < size.min(in_rows);
+        if size <= in_rows && !packs_alone {
+            return Ok(());
+        }
+        if self.effort == Effort::Once {
+            self.longer += size - in_rows;
+            return Ok(());
+        }
+
+        let effort = match packs_alone {
+            true => Effort::Compare,
+            false => Effort::Rows,
+        };
+        let mut rows = |writer: &mut Self| {
+            let outer = mem::replace(&mut writer.skips, skips);
+            let written = rows(writer);
+            writer.skips = outer;
+            written
+        };
+        // Another chunk may have stopped counting early, or user code may fail on retry.
+        // In either case keep the table until we've written the rows.
+        if size > in_rows && sizes.chunks == 1 && !sizes.runs_code {
+            self.rewind(&before);
+            return self.with_effort(effort, &mut rows);
+        }
+
+        let after = self.mark();
+        (self.memory, self.items, self.tables) = (before.memory, before.items, before.tables);
+        let written = self.with_effort(effort, &mut rows);
+        if written.is_err() || self.position() - after.position >= size {
+            self.rewind(&after);
+            return Ok(());
+        }
+        self.cut(&before, &after);
+        Ok(())
+    }
+
+    fn with_effort(&mut self, effort: Effort, put: Put<'_>) -> Result<(), PakError> {
+        let outer = mem::replace(&mut self.effort, effort);
+        let written = put(self);
+        self.effort = outer;
+        written
     }
 
     #[inline]
@@ -765,21 +1158,37 @@ impl Writer {
     }
 
     fn table_rows<T: Encode>(&mut self, values: &[T]) -> Result<(), PakError> {
-        let mut chunks = values.chunks(T::CHUNK);
-
-        self.tables(
-            T::items,
-            T::ITEMS,
-            T::CHUNK,
+        self.shorter(
             values.len(),
-            &mut |table, depth| {
-                let values = chunks.next().unwrap_or_default();
-                if const { T::SLOTS.only_numbers() && !T::FLAT } {
-                    return table.extend_blocks(values, depth);
-                }
-                T::put_rows(values, table, depth)
+            &mut |writer| {
+                let mut chunks = values.chunks(T::CHUNK);
+                writer.tables(
+                    T::items,
+                    T::ITEMS,
+                    T::CHUNK,
+                    values.len(),
+                    &mut |table, at| {
+                        let values = chunks.next().unwrap_or_default();
+                        if const { T::SLOTS.only_numbers() && !T::FLAT } {
+                            return table.extend_blocks(values, at);
+                        }
+                        T::put_rows(values, table, at)
+                    },
+                )
             },
+            &mut |writer| writer.write_rows(values),
         )
+    }
+
+    fn finish(&mut self, table: &Table, columns: Columns) -> Result<usize, PakError> {
+        self.sizes.chunks += 1;
+        let (start, in_rows) = (self.position(), self.sizes.in_rows);
+        let memory = table::write::finish(table, columns, self)?;
+
+        if self.position() - start > self.sizes.in_rows - in_rows {
+            self.sizes.in_rows = in_rows + table::rows::length(table, columns);
+        }
+        Ok(memory)
     }
 
     fn tables(
@@ -788,24 +1197,55 @@ impl Writer {
         slots: Slots,
         chunk: usize,
         count: usize,
-        put: &mut dyn FnMut(&mut Table, usize) -> Result<(), PakError>,
+        put: &mut dyn FnMut(&mut Table, At<'_>) -> Result<(), PakError>,
     ) -> Result<(), PakError> {
         self.count(count, true)?;
-        let mut table = Table::with_rows(slots, count.min(chunk));
-        table.sampling = self.sampling;
-        table.count_only = self.count_only;
-        #[cfg(feature = "zeroize")]
-        {
-            table.places = self.bytes.places.is_some();
-        }
+        let how = How {
+            count_only: self.count_only,
+            #[cfg(feature = "zeroize")]
+            places: self.bytes.places.is_some(),
+            #[cfg(not(feature = "zeroize"))]
+            places: false,
+            effort: self.effort.in_table(),
+        };
+        let spare = self.spare.take().filter(|spare| {
+            core::ptr::fn_addr_eq(spare.columns, columns) && spare.count_only == how.count_only
+        });
+        let mut table = match spare {
+            Some(spare) => spare.table,
+            None => Table::with_rows(slots, count.min(chunk)),
+        };
+        table.limits = self.limits;
 
+        let mut is_small = true;
         for _ in 0..count.div_ceil(chunk) {
-            put(&mut table, self.depth)?;
-            let memory = table::write::finish(&mut table, columns, self)?;
+            let used = Used::new(how);
+            used.add_rows(count.min(chunk));
+            let at = At {
+                depth: self.depth,
+                used: &used,
+            };
+            if let Err(error) = put(&mut table, at) {
+                self.sizes.is_sparse = used.is_sparse.get();
+                return Err(error);
+            }
+
+            self.sizes.runs_code |= used.runs_code.get();
+            self.memory = self.memory.saturating_add(used.memory.get());
+            let memory = self.finish(&table, columns)?;
+            self.sizes.in_rows = self.sizes.in_rows.saturating_sub(used.longer.get());
             self.tables = self.tables.max(memory);
             #[cfg(all(feature = "std", feature = "zeroize"))]
             self.mark_nested_secret();
-            table.clear();
+            is_small &= table.clear();
+        }
+
+        if is_small {
+            self.spare = Some(Spare {
+                columns,
+                count_only: how.count_only,
+                table,
+            });
         }
         Ok(())
     }
@@ -815,25 +1255,35 @@ impl Writer {
         rows: usize,
         values: &[N],
     ) -> Result<(), PakError> {
-        let packed = self.packs::<N>(values.len());
-        self.count(rows, packed)?;
-        if !packed {
-            N::write_all(values, self);
-            return Ok(());
+        let mut write_all = |writer: &mut Self| {
+            writer.count(rows, false)?;
+            seen(values.len());
+            N::write_all(values, writer);
+            Ok(())
+        };
+        if !self.packs::<N>(values.len()) {
+            return write_all(self);
         }
-
-        self.tables = self.tables.max(16 * TABLE_MEMORY);
 
         if let Some(lanes) = N::lanes(values) {
-            let blocks = Blocks::list(lanes);
-            write_numbers(&blocks, N::LIST, self);
+            if !write_list(&Blocks::list(lanes), N::LIST, rows, self)? {
+                return write_all(self);
+            }
+            self.tables = self.tables.max(16 * TABLE_MEMORY);
             return Ok(());
         }
 
-        let mut table = Table::with_rows(N::SLOTS, values.len());
-        table.extend_numbers(values);
-        table::write::finish(&mut table, N::items, self)?;
-        Ok(())
+        self.shorter(
+            values.len(),
+            &mut |writer| {
+                writer.count(rows, true)?;
+                writer.tables = writer.tables.max(16 * TABLE_MEMORY);
+                let mut table = Table::with_rows(N::SLOTS, values.len());
+                table.extend_numbers(values);
+                writer.finish(&table, N::items).map(|_| ())
+            },
+            &mut write_all,
+        )
     }
 
     /// Writes a nested value, counting it against the depth and memory limits.
@@ -842,7 +1292,10 @@ impl Writer {
         self.charge(const { slot::<T>() });
         let outer = self.depth;
         self.depth = deeper(outer, const { own_levels::<T>().saturating_sub(1) })?;
-        let result = value.put_in(self);
+        let result = match self.longest {
+            true => value.put_in(&mut Longest { writer: self }),
+            false => value.put_in(self),
+        };
 
         self.depth = outer;
         result
@@ -930,13 +1383,14 @@ impl Writer {
         }
     }
 }
+impl Limited for Writer {
+    #[cfg_attr(fast, inline(always))]
+    fn limits(&mut self) -> &mut Option<&'static Limits> {
+        &mut self.limits
+    }
+}
 impl Sink for Writer {
     type Outer = ();
-
-    #[cfg_attr(fast, inline(always))]
-    fn max(&mut self) -> &mut usize {
-        &mut self.max_len
-    }
 
     #[inline]
     fn sized(
@@ -996,10 +1450,27 @@ impl Sink for Writer {
     }
 
     #[inline]
+    fn unsignable(&mut self, why: impl FnOnce() -> PakError) -> Result<(), PakError> {
+        match self.signing {
+            true => Err(why()),
+            false => Ok(()),
+        }
+    }
+
+    #[inline]
     fn foreign<R>(&mut self, run: impl FnOnce() -> R) -> R {
-        let (result, memory) = foreign(self.depth, self.secret, run);
-        if memory > 0 {
-            self.charge_nested(memory);
+        let (result, nested) = foreign(self.depth, self.secret, self.rules(), run);
+        self.longer += nested.longer;
+        if nested.memory > 0 {
+            self.charge_nested(nested.memory);
+        }
+        result
+    }
+
+    fn aside<R>(&mut self, run: impl FnOnce() -> R) -> R {
+        let (result, nested) = foreign(self.depth, self.secret, Rules::NONE, run);
+        if nested.memory > 0 {
+            self.charge_nested(nested.memory);
         }
         result
     }
@@ -1032,9 +1503,8 @@ impl Sink for Writer {
     fn leave(&mut self, (): ()) {}
 
     #[cfg_attr(fast, inline(always))]
-    fn text(&mut self, text: &str) -> Result<(), PakError> {
-        // Text has no items to inherit the limit, so we can skip the store in `check_max`.
-        allowed(text.len(), self.max_len, "bytes")?;
+    fn text(&mut self, text: &str, _: usize) -> Result<(), PakError> {
+        self.check_max(text.len(), "bytes")?;
         self.slice(text.as_bytes());
         Ok(())
     }
@@ -1050,42 +1520,62 @@ impl Sink for Writer {
             self.items += values.len() as u64;
         }
         self.charge(item.saturating_mul(values.len()));
-        self.deeper::<T>(|writer| T::put_list(values, writer))
+        self.rows::<T>(|writer| T::put_list(values, writer))
     }
 
     fn entries<E: Entry>(
         &mut self,
         count: usize,
-        mut entries: impl Iterator<Item = E>,
+        entries: impl Iterator<Item = E> + Clone,
         item: usize,
     ) -> Result<(), PakError> {
+        self.check_max(count, "values")?;
         if count == 0 {
             return self.count(0, false);
         }
 
         self.items += count as u64;
         self.charge(item.saturating_mul(count));
-        self.deeper::<E::Row>(|writer| {
+        let mut rows = |writer: &mut Self| {
+            writer.count(count, false)?;
+            seen(count);
+            let mut entries = entries.clone();
+            let start = writer.bytes.len();
+            if let Some(first) = entries.next() {
+                first.put_entry(writer)?;
+                writer.reserve_rows(start, count - 1);
+            }
+            for _ in 0..count.div_ceil(ROWS_PER_CHECK) {
+                let mut rows = entries.by_ref().take(ROWS_PER_CHECK);
+                rows.try_for_each(|entry| entry.put_entry(writer))?;
+                writer.check_bytes()?;
+            }
+            Ok(())
+        };
+        self.rows::<E::Row>(|writer| {
             if !writer.packs::<E::Row>(count) {
-                writer.count(count, false)?;
-                let start = writer.bytes.len();
-                if let Some(first) = entries.next() {
-                    first.put_entry(writer)?;
-                    writer.reserve_rows(start, count - 1);
-                }
-                return entries.try_for_each(|entry| entry.put_entry(writer));
+                return rows(writer);
+            }
+            if (writer.skips > 0 || writer.effort == Effort::Once)
+                && const { E::Row::SLOTS.groups > 0 }
+            {
+                return writer.skipping(rows);
             }
 
-            writer.tables(
-                E::Row::items,
-                E::Row::ITEMS,
-                E::Row::CHUNK,
-                count,
-                &mut |table, depth| {
-                    let mut rows = entries.by_ref().take(E::Row::CHUNK);
-                    rows.try_for_each(|entry| entry.put_row(table, depth))
-                },
-            )
+            let mut pack = |writer: &mut Self| {
+                let mut entries = entries.clone();
+                writer.tables(
+                    E::Row::items,
+                    E::Row::ITEMS,
+                    E::Row::CHUNK,
+                    count,
+                    &mut |table, at| {
+                        let mut rows = entries.by_ref().take(E::Row::CHUNK);
+                        rows.try_for_each(|entry| entry.put_row(table, at))
+                    },
+                )
+            };
+            writer.shorter(count, &mut pack, &mut rows)
         })
     }
 

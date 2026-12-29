@@ -1,7 +1,7 @@
 use super::lists;
 use crate::{
-    Defaults, Encode, Failed, Guard, Held, MaxLen, Most, Pak, PakError, Parts, Reader, Shape, Sink,
-    Slots, Source, Walk, Writer, opaque_size, sealed::Sealed, slot, table::write,
+    Defaults, Encode, Failed, Guard, Held, MessageMax, Most, Pak, PakError, Parts, Place, Reader,
+    Shape, Sink, Slots, Source, Walk, Weight, Writer, opaque_size, slot, table::write,
 };
 use alloc::{borrow::Cow, vec::Vec};
 use arrayvec::ArrayVec;
@@ -22,15 +22,33 @@ impl<T: Encode> Encode for &T {
     const MAX_BYTES: usize = T::MAX_BYTES;
     const MAX_ITEMS: usize = T::MAX_ITEMS;
     const MOST: Most = T::MOST;
+    const PLACE: Place = T::PLACE;
+    const HELD: Held = T::HELD;
     const SECRET: bool = T::SECRET;
     const BORROWS: bool = true;
     const SENT_ONLY: bool = true;
     const ALIGN: usize = T::ALIGN;
     const BYTE: bool = T::BYTE;
+    const BITS: bool = T::BITS;
     const FLAT: bool = T::FLAT;
     const BULK: bool = T::BULK;
     const CHUNK: usize = T::CHUNK;
     const MIN_ROWS: usize = T::MIN_ROWS;
+
+    #[inline]
+    fn weigh(&self, weight: &mut Weight) {
+        T::weigh(self, weight);
+    }
+
+    #[inline]
+    fn message_max(&self) -> MessageMax {
+        T::message_max(self)
+    }
+
+    #[inline]
+    fn message_max_in(bytes: &[u8]) -> MessageMax {
+        T::message_max_in(bytes)
+    }
 
     fn name() -> &'static str {
         T::name()
@@ -79,20 +97,24 @@ impl<T: Encode> Encode for &T {
     }
 
     #[inline]
-    fn put_rows(values: &[Self], table: &mut write::Table, depth: usize) -> Result<(), PakError> {
+    fn put_rows(
+        values: &[Self],
+        table: &mut write::Table,
+        at: write::At<'_>,
+    ) -> Result<(), PakError> {
         if const { T::BULK } {
             return values
                 .iter()
-                .try_for_each(|&value| T::put_rows(slice::from_ref(value), table, depth));
+                .try_for_each(|&value| T::put_rows(slice::from_ref(value), table, at));
         }
-        table.extend(values, depth)
+        table.extend(values, at)
     }
 
     fn put_list(values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
         if const { T::BULK } {
             return put_copies(values, writer, T::put_list);
         }
-        writer.rows(values)
+        writer.put_rows(values)
     }
 
     fn put_flat(rows: usize, values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
@@ -136,10 +158,6 @@ impl<T: Encode> Encode for &T {
         T::encode_data(self, writer)
     }
 }
-impl<T: Encode> Sealed for &T {}
-impl<T: MaxLen> MaxLen for &T {
-    const HELD: Held = T::HELD;
-}
 
 fn put_copies<T: Encode>(
     values: &[&T],
@@ -157,7 +175,7 @@ fn put_copies<T: Encode>(
     put(&copies, writer)
 }
 
-/// Encode either a borrowed or owned value. Decode always gives you `Cow::Owned`.
+/// Decoding always produces `Cow::Owned`.
 impl<T: Encode + Clone> Encode for Cow<'_, T> {
     type Bytes = T::Bytes;
 
@@ -171,7 +189,9 @@ impl<T: Encode + Clone> Encode for Cow<'_, T> {
     const SLOTS: Slots = T::SLOTS;
     const MAX_BYTES: usize = T::MAX_BYTES;
     const MAX_ITEMS: usize = T::MAX_ITEMS;
-    const MOST: Most = T::MOST.inside();
+    const MOST: Most = T::MOST;
+    const PLACE: Place = T::PLACE;
+    const HELD: Held = T::HELD;
     const SECRET: bool = T::SECRET;
     const BORROWS: bool = T::BORROWS;
     const SENT_ONLY: bool = T::SENT_ONLY;
@@ -180,6 +200,21 @@ impl<T: Encode + Clone> Encode for Cow<'_, T> {
     const RESETS: &'static [(usize, usize)] = T::RESETS;
     const SKIPS: bool = T::SKIPS;
     const WAS: &'static [(usize, usize, &'static str)] = T::WAS;
+
+    #[inline]
+    fn weigh(&self, weight: &mut Weight) {
+        T::weigh(self, weight);
+    }
+
+    #[inline]
+    fn message_max(&self) -> MessageMax {
+        T::message_max(self)
+    }
+
+    #[inline]
+    fn message_max_in(bytes: &[u8]) -> MessageMax {
+        T::message_max_in(bytes)
+    }
 
     fn name() -> &'static str {
         T::name()
@@ -258,6 +293,8 @@ impl<T: Encode> Encode for &[T] {
     const INLINE: usize = Vec::<T>::INLINE;
     const SLOTS: Slots = Vec::<T>::SLOTS;
     const MOST: Most = Vec::<T>::MOST;
+    const PLACE: Place = Vec::<T>::PLACE;
+    const HELD: Held = Vec::<T>::HELD;
     const BORROWS: bool = true;
     const SENT_ONLY: bool = true;
 
@@ -284,8 +321,4 @@ impl<T: Encode> Encode for &[T] {
     }
 
     encode_data!();
-}
-impl<T: Encode> Sealed for &[T] {}
-impl<T: Encode> MaxLen for &[T] {
-    const HELD: Held = Vec::<T>::HELD;
 }

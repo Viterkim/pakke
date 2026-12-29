@@ -90,7 +90,6 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         );
     }
 
-    // &'static Thing can have its own impl Pak.
     let sent_only = body.active().any(|field| {
         let borrows = Borrows::of(field.wire());
         let converted = field.send_as.is_some();
@@ -170,7 +169,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         let ty = field.wire();
         let checked = check_field(field, value.clone()).map(|check| {
             quote! {
-                if let #result::Err(#error) = #pakke::Sink::foreign(#sink, || #check) {
+                if let #result::Err(#error) = #pakke::Sink::aside(#sink, || #check) {
                     #otherwise;
                 }
             }
@@ -200,10 +199,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             false => plain,
         };
 
-        (
-            setup,
-            convert::put_with_max_len(ty, field.max_len.as_ref(), put, &pakke, &sink),
-        )
+        (setup, field.limit.wrap(put, &pakke, &sink))
     };
     let write = |field: &Member, value: TokenStream| {
         let failed = field_error(field);
@@ -261,7 +257,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             plain
         };
 
-        let get = convert::get_with_max_len(ty, field.max_len.as_ref(), get, &pakke, &source);
+        let get = field.limit.wrap(get, &pakke, &source);
         let value = read_or_fail(get, field);
         let Some(wire) = &field.send_as else {
             return value;
@@ -424,7 +420,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                     let ty = field.wire();
 
                     let plain = !field.marked
-                        && field.max_len.is_none()
+                        && field.limit.is_empty()
                         && field.send_as.is_none()
                         && field.check.is_none();
                     let put = if plain {
@@ -442,7 +438,6 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 put_block = Some(encode_fields(quote!(#(#writes)* return #result::Ok(());)));
             }
 
-            // Without an `empty` a `RangeInclusive` of this type never gets wiped.
             if (numbers || GUARDS) && shape.members.iter().all(|field| field.send_as.is_none()) {
                 let values = shape.members.iter().map(|field| match field.skip {
                     true => {
@@ -615,7 +610,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     };
     let put = match check(quote!(self)) {
         Some(check) => quote! {
-            if let #result::Err(#error) = #pakke::Sink::foreign(#sink, || #check) {
+            if let #result::Err(#error) = #pakke::Sink::aside(#sink, || #check) {
                 return #result::Err(#error);
             }
             #put
@@ -776,7 +771,6 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             };
 
             let ty = &field.ty;
-            // With `as` the original type might have no wipe. Literals are in the binary anyway.
             let literal = matches!(&field.missing, Some(Missing::Value(Expr::Lit(_))));
             let guard = (GUARDS && field.send_as.is_none() && !literal)
                 .then(|| protect(field, quote!(&mut #row), quote!(false)));
@@ -873,7 +867,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     });
 
     let was = layout::old_names(body, &options, &pakke);
-    let max_bytes = options.max_len.map(|max| {
+    let max_bytes = options.limit.max_len.map(|max| {
         quote!(
             const MAX_BYTES: ::core::primitive::usize = #max;
         )
@@ -965,13 +959,25 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         let check = convert::check_open(&ty, &at, &pakke);
         quote_spanned!(ty.span()=> const _: () = #check;)
     });
-    let inline = if generic.is_empty() {
+    let limited = body.active().filter(|field| !field.limit.is_empty());
+    let (generic_limits, limited): (Vec<_>, Vec<_>) =
+        limited.partition(|field| is_generic(field.wire(), &input.generics));
+    let limited = limited.into_iter().map(|field| {
+        let mut ty = field.wire().clone();
+        Static.visit_type_mut(&mut ty);
+        let check = field.limit.check(&ty, &pakke);
+        quote!(const _: () = #check;)
+    });
+    let inline = if generic.is_empty() && generic_limits.is_empty() {
         inline
     } else {
         let checks = generic
             .into_iter()
             .map(|(ty, at)| convert::check_open(ty, &at, &pakke));
-        quote!({ #(#checks;)* #inline })
+        let limits = generic_limits
+            .into_iter()
+            .map(|field| field.limit.check(field.wire(), &pakke));
+        quote!({ #(#checks;)* #(#limits;)* #inline })
     };
     let slices = body
         .active()
@@ -992,7 +998,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         let fields = body.active().map(Member::wire);
         whole::check_read(fields, &input.generics, bounded, &pakke)
     });
-    let checks = quote!(#(#slices)* #(#wiped)* #(#open)* #secret_check #read_checks);
+    let checks = quote!(#(#slices)* #(#wiped)* #(#open)* #(#limited)* #secret_check #read_checks);
     let wipe_import = (hidden || body.active().any(Member::secret))
         .then(|| quote!(#[allow(unused_imports)] use #pakke::FieldSecret as _;));
 
@@ -1050,6 +1056,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         }
     };
 
+    let weigh = weigh(body, &mut names, &pakke);
     Ok(quote! {
         #conversions
 
@@ -1074,6 +1081,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 const BORROWS: ::core::primitive::bool = #borrows;
                 const MOST: #pakke::Most = #limits;
                 #align
+                const PLACE: #pakke::Place = #pakke::Place::OWN;
                 #max_bytes
                 #max_items
                 #only
@@ -1089,6 +1097,8 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
                 }
 
                 #put_block
+
+                #weigh
 
                 #empty
 
@@ -1115,7 +1125,6 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
-// A custom type called String just misses the fast path for numbers.
 fn is_non_numeric(ty: &Type) -> bool {
     const NAMES: [&str; 9] = [
         "String", "str", "Vec", "Option", "Box", "HashMap", "HashSet", "BTreeMap", "BTreeSet",
@@ -1150,4 +1159,57 @@ pub fn is_deprecated(input: &DeriveInput) -> bool {
                 .any(|variant| variant.attrs.iter().any(deprecated) || in_fields(&variant.fields)),
             Data::Union(_) => false,
         }
+}
+
+fn weigh(body: &Body, names: &mut Names, pakke: &TokenStream) -> Option<TokenStream> {
+    let is_weighed = |field: &&Member| {
+        !field.skip && field.send_as.is_none() && !field.secret() && !convert::is_number(&field.ty)
+    };
+    let shapes = match body {
+        Body::Struct(shape) => std::slice::from_ref(shape),
+        Body::Enum(variants) => variants,
+    };
+    if !shapes
+        .iter()
+        .any(|shape| shape.members.iter().any(|field| is_weighed(&field)))
+    {
+        return None;
+    }
+
+    let weight = names.binding("weight");
+    let arms = shapes.iter().map(|shape| {
+        let bindings: Vec<_> = (0..shape.members.len())
+            .map(|index| names.binding(&format!("field_{index}")))
+            .collect();
+        let fields = shape.members.iter().zip(&bindings);
+        let pattern = fields
+            .clone()
+            .map(|(field, binding)| match is_weighed(&field) {
+                true => quote!(#binding),
+                false => quote!(_),
+            });
+        let path = match body {
+            Body::Struct(_) => quote!(Self),
+            Body::Enum(_) => {
+                let variant = &shape.name;
+                quote!(Self::#variant)
+            }
+        };
+        let pattern = shape.construct(path, pattern.collect());
+
+        let weighed = fields
+            .filter(|(field, _)| is_weighed(field))
+            .map(|(field, binding)| {
+                let ty = &field.ty;
+                quote!(<#ty as #pakke::Encode>::weigh(#binding, #weight);)
+            });
+        quote!(#pattern => { #(#weighed)* })
+    });
+    let arms: Vec<_> = arms.collect();
+    Some(quote! {
+        #[inline]
+        fn weigh(&self, #weight: &mut #pakke::Weight) {
+            match self { #(#arms)* }
+        }
+    })
 }

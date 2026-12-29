@@ -1,9 +1,12 @@
 use super::{
-    Buffer, Defaults, Failed, Fill, Most, PakError, Parts, SentBytes, Shape, Sink, Slots, Source,
-    Walk,
+    Buffer, Defaults, Failed, Fill, Held, Limits, MessageMax, Most, PakError, Parts, Place,
+    SentBytes, Shape, Sink, Slots, Source, Walk, Weight,
+    encode::ListSizes,
+    encode::{Effort, Spare},
     impls::{array, wrong_length},
     slot,
     table::{CHUNK, read, write},
+    weigh::seen,
 };
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
@@ -56,7 +59,26 @@ pub trait Encode: Sized {
     const MAX_ITEMS: usize = usize::MAX;
 
     #[doc(hidden)]
+    #[inline]
+    fn message_max(&self) -> MessageMax {
+        MessageMax::of::<Self>()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    fn message_max_in(_: &[u8]) -> MessageMax {
+        MessageMax::of::<Self>()
+    }
+
+    #[doc(hidden)]
     const MOST: Most = Most::UNLIMITED;
+
+    #[doc(hidden)]
+    const PLACE: Place = Place::NOTHING;
+
+    // Putting `MOST` in `PLACE` would give recursive types a const cycle just for checking a field limit.
+    #[doc(hidden)]
+    const HELD: Held = Held::own(Self::MOST);
 
     #[doc(hidden)]
     const HANDWRITTEN: bool = true;
@@ -77,6 +99,9 @@ pub trait Encode: Sized {
     const BYTE: bool = false;
 
     #[doc(hidden)]
+    const BITS: bool = false;
+
+    #[doc(hidden)]
     const FLAT: bool = false;
 
     #[doc(hidden)]
@@ -89,9 +114,30 @@ pub trait Encode: Sized {
     const MIN_ROWS: usize = 32;
 
     #[doc(hidden)]
+    #[inline]
+    fn weigh(&self, _: &mut Weight) {}
+
+    #[doc(hidden)]
+    #[inline]
+    fn weigh_all<'v>(values: impl Iterator<Item = &'v Self>, weight: &mut Weight)
+    where
+        Self: 'v,
+    {
+        if const { Self::SLOTS.groups + Self::SLOTS.texts == 0 } {
+            return;
+        }
+        for value in values {
+            if weight.is_done() {
+                break;
+            }
+            seen(1);
+            value.weigh(weight);
+        }
+    }
+
+    #[doc(hidden)]
     const SENT_ONLY: bool = false;
 
-    // (variant, field), or `Defaults::WHOLE` for a default on the enum.
     #[doc(hidden)]
     const DEFAULTS: &'static [(usize, usize)] = &[];
 
@@ -101,7 +147,6 @@ pub trait Encode: Sized {
     #[doc(hidden)]
     const SKIPS: bool = false;
 
-    // (variant, field, old name). `Defaults::WHOLE` for the type, `Defaults::VARIANT` in the field slot for a variant.
     #[doc(hidden)]
     const WAS: &'static [(usize, usize, &'static str)] = &[];
 
@@ -167,18 +212,22 @@ pub trait Encode: Sized {
 
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
-    fn put_rows(values: &[Self], table: &mut write::Table, depth: usize) -> Result<(), PakError> {
-        table.extend(values, depth)
+    fn put_rows(
+        values: &[Self],
+        table: &mut write::Table,
+        at: write::At<'_>,
+    ) -> Result<(), PakError> {
+        table.extend(values, at)
     }
 
     #[doc(hidden)]
     fn put_list(values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
-        writer.rows(values)
+        writer.put_rows(values)
     }
 
     #[doc(hidden)]
     fn put_flat(_: usize, values: &[Self], writer: &mut Writer) -> Result<(), PakError> {
-        writer.rows(values)
+        writer.put_rows(values)
     }
 
     #[doc(hidden)]
@@ -251,7 +300,6 @@ pub trait Pak: Encode {
         Self::get_from(source)
     }
 
-    // `with` avoids copying a large return value off the stack.
     #[doc(hidden)]
     #[cfg_attr(fast, inline(always))]
     fn get_with<'a, S: Source<'a>, R>(
@@ -310,6 +358,14 @@ pub trait Pak: Encode {
     }
 
     #[doc(hidden)]
+    #[inline]
+    fn get_shared<'a, S: Source<'a>, P: FromIterator<Self>>(
+        _: &mut S,
+    ) -> Result<Option<P>, Failed> {
+        Ok(None)
+    }
+
+    #[doc(hidden)]
     fn get_raw<const N: usize, const M: usize>(
         _: &mut Reader<'_>,
         _: usize,
@@ -358,21 +414,27 @@ pub trait Pak: Encode {
 pub struct Writer {
     pub(super) bytes: Buffer,
     pub(super) start: usize,
-    // The first byte of an unfinished length stores how many bytes we reserved for it.
     pub(super) open: usize,
     pub(super) memory: u64,
     pub(super) items: u64,
     pub(super) tables: usize,
     pub(super) depth: usize,
     pub(super) secret: bool,
-    pub(super) plain: bool,
-    // During a nested encode this holds the outer writer's trust setting.
+    pub(super) effort: Effort,
+    pub(super) longer: usize,
+    pub(super) skips: usize,
+    pub(super) signing: bool,
+    pub(super) longest: bool,
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(super) trusted: bool,
     pub(super) count_only: bool,
     pub(super) skipped: usize,
-    pub(super) sampling: bool,
-    pub(super) max_len: usize,
+    pub(super) limits: Option<&'static Limits>,
+    pub(super) max_bytes: usize,
+    pub(super) is_over: bool,
+    pub(super) sizes: ListSizes,
+    pub(super) has_few_items: bool,
+    pub(super) spare: Option<Spare>,
 }
 
 pub struct Budget {
@@ -400,5 +462,5 @@ pub struct Reader<'a> {
     pub(super) budget: &'a Budget,
     pub(super) depth: usize,
     pub(super) secret: bool,
-    pub(super) max_len: usize,
+    pub(super) limits: Option<&'static Limits>,
 }

@@ -1,6 +1,8 @@
 #![cfg(feature = "macros")]
 use er::*;
-use pakke::{Encode, Pak, PakError, Reader, Writer, encode, load, save};
+use pakke::{
+    Encode, Pak, PakError, Reader, Writer, encode, encode_to_sign, load, longest_len, save,
+};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -42,7 +44,187 @@ fn format() -> ErTest {
 
     let points: Vec<_> = (0..32).map(|x| Point { x, y: -3 }).collect();
     bytes(points, &[65, 130, 0, 2, 65, 5])?;
+    let id = |x| if x % 8 == 3 { 1 << 35 } else { x };
+    let ids = (0..32).flat_map(|x| match x % 8 {
+        3 => vec![0x80, 0x80, 0x80, 0x80, 0x80, 1],
+        _ => vec![x as u8],
+    });
+    let ids: Vec<u8> = ids.collect();
+    bytes(
+        (0..32).map(|x| (id(x), 9u8)).collect::<Vec<(u64, _)>>(),
+        &[&[65, 129, 52][..], &ids, &[65, 9]].concat(),
+    )?;
 
+    Ok(())
+}
+
+fn numbers() -> impl FnMut() -> u64 {
+    let mut state = 85;
+    move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        match state % 4 {
+            0 => state,
+            1 => state >> (state % 60),
+            _ => state % 200,
+        }
+    }
+}
+
+#[test]
+fn never_longer_than_rows() -> ErTest {
+    fn check(list: impl Encode) -> ErTest {
+        let rows = encode_to_sign(&list).er_test()?.len();
+        assert!(encode(&list).er_test()?.len() <= rows);
+        Ok(())
+    }
+
+    check(vec![[false; 32]; 40])?;
+    let mut number = numbers();
+    check(
+        (0..128)
+            .map(|x| ((x * x * 7) >> 3) as u8)
+            .collect::<Vec<_>>(),
+    )?;
+    check((0..33).map(|x| 1.0 / x as f32).collect::<Vec<_>>())?;
+    check([vec![String::new(); 31], vec!["x".repeat(300)]].concat())?;
+
+    for count in [4, 16, 31, 64, 100, 5000] {
+        check((0..count).map(|_| number()).collect::<Vec<_>>())?;
+        check((0..count).map(|_| number() as i32).collect::<Vec<_>>())?;
+        check(
+            (0..count)
+                .map(|_| (number(), number().is_multiple_of(2), "x"))
+                .collect::<Vec<_>>(),
+        )?;
+
+        let lists = (0..count).map(|_| (0..number() % 40).map(|_| number()).collect::<Vec<_>>());
+        check(
+            lists
+                .map(|list| (list.len() > 9).then_some(list))
+                .collect::<Vec<_>>(),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn lists_in_a_list() -> ErTest {
+    let ids: Vec<u32> = (7..1000).collect();
+    let one = encode(&ids).er_test()?.len();
+    assert!(encode(&vec![ids; 50]).er_test()?.len() < 51 * one);
+    Ok(())
+}
+
+#[test]
+fn longest() -> ErTest {
+    #[derive(Pak)]
+    enum Change {
+        Say(#[pak(max_len = 20)] String, u64),
+        Many(Vec<Point>),
+        Left(Option<i64>),
+    }
+
+    let mut number = numbers();
+    let mut changes = || -> Vec<_> {
+        (0..90)
+            .map(|index| match index % 4 {
+                0 => Change::Say("x".repeat(number() as usize % 21), number()),
+                1 => Change::Left(Some(number() as i64)),
+                2 => Change::Left(None),
+                _ => {
+                    let point = |_| Point {
+                        x: number() as u16,
+                        y: number() as i16,
+                    };
+                    Change::Many((0..index).map(point).collect())
+                }
+            })
+            .collect()
+    };
+
+    let longest = longest_len(&changes()).er_test()?;
+    for count in [90, 90, 33, 5, 0] {
+        assert!(encode(&changes()[..count]).er_test()?.len() <= longest);
+    }
+
+    assert_eq!(
+        longest_len(&Some((1usize, "abc", [true; 9]))).er_test()?,
+        17
+    );
+    Ok(())
+}
+
+// Never change these bytes. Old signatures would stop verifying.
+#[test]
+fn bytes_to_sign() -> ErTest {
+    let sevens = encode_to_sign(&[7u64; 33][..]).er_test()?;
+    assert_eq!(sevens, [&[66][..], &[7; 33]].concat());
+
+    let points: Vec<_> = (0..32).map(|x| Point { x, y: -3 }).collect();
+    let rows: Vec<_> = (0..32).flat_map(|x| [x, 5]).collect();
+    assert_eq!(
+        encode_to_sign(&points).er_test()?,
+        [&[64][..], &rows].concat()
+    );
+
+    let mixed = (
+        ("invite", Command::Move(Point { x: 300, y: 4 })),
+        BTreeMap::from([(2u8, vec![true, false]), (1, Vec::new())]),
+        (Some(-1.5f32), f64::NAN, usize::MAX as u32 as usize),
+    );
+    assert_eq!(
+        encode_to_sign(&mixed).er_test()?,
+        [
+            &b"\x06invite\x01\xac\x02\x08"[..],
+            &[4, 1, 0, 2, 4, 0b01],
+            &[1, 0, 0, 0xc0, 0xbf],
+            &[0, 0, 0, 0, 0, 0, 0xf8, 0x7f],
+            &[0xff, 0xff, 0xff, 0xff, 0x0f],
+        ]
+        .concat()
+    );
+
+    let read: Vec<u64> = pakke::decode(&sevens).er_test()?;
+    assert_eq!(read, [7; 33]);
+
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn sign_what_everybody_reads() -> ErTest {
+    use std::{collections::HashMap, time::SystemTime};
+
+    struct Nested(HashMap<u8, u8>);
+    impl Encode for Nested {
+        type Bytes = Vec<u8>;
+
+        fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
+            writer.write(&encode(&self.0)?)
+        }
+    }
+
+    assert!(encode_to_sign(&(1u8, HashMap::<u8, u8>::new())).is_err());
+    assert!(encode_to_sign(&Nested(HashMap::new())).is_err());
+    assert!(encode_to_sign(&SystemTime::UNIX_EPOCH).is_err());
+
+    #[derive(Pak)]
+    #[pak(check = hashes)]
+    struct Checked(u8);
+    impl Checked {
+        fn hashes(&self) -> Result<(), PakError> {
+            encode(&HashMap::from([(1u8, self.0)]))?;
+            Ok(())
+        }
+    }
+    encode_to_sign(&Checked(1)).er_test()?;
+
+    #[derive(Pak)]
+    #[pak(max_len = 9)]
+    struct Small(Vec<u64>);
+    assert_eq!(encode_to_sign(&Small(vec![7; 40])).er_test()?.len(), 41);
     Ok(())
 }
 

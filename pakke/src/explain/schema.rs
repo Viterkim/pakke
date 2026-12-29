@@ -1,5 +1,5 @@
 use crate::{
-    Encode, Kind, Pak, PakError, Parts, Reader, Shape, Slots, Walk, levels,
+    Encode, Kind, Limits, Pak, PakError, Parts, Reader, Shape, Slots, Walk, levels,
     shape::last_names,
     slot,
     table::{Columns, Group},
@@ -21,7 +21,6 @@ pub type Read = fn(&mut Reader<'_>) -> Result<(), PakError>;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cover {
     Nothing,
-    // Hide text, lists and handwritten types.
     Long,
     All,
 }
@@ -117,7 +116,6 @@ impl Schema {
         schema
     }
 
-    // A handwritten impl can read a secret without declaring it.
     pub fn may_have_secret(&self, schemas: &mut Schemas) -> bool {
         let may_have_secret = |form| matches!(form, Form::Opaque | Form::Secret);
         may_have_secret(self.form) || any_field(self.all_fields(), schemas, may_have_secret)
@@ -316,7 +314,7 @@ impl Shape for Schema {
         self.field::<T>(name, None);
     }
 
-    fn field<T: Encode>(&mut self, name: &str, _: Option<usize>) {
+    fn field<T: Encode>(&mut self, name: &str, _: Option<&'static Limits>) {
         let describe = match self.read {
             Some(_) => self.parts.next(),
             None => Some(Self::sent::<T> as fn() -> Self),

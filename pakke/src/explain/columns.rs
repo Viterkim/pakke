@@ -274,7 +274,7 @@ impl<'a> Trace<'a> {
             budget: self.reader.budget,
             depth: self.reader.depth,
             secret: false,
-            max_len: usize::MAX,
+            limits: None,
         })
     }
 
@@ -376,6 +376,7 @@ fn layout(column: &Column<'_>, rows: usize, show: Show<'_>) -> String {
             let patches = column.patches.as_ref().map_or(0, |patches| patches.count());
             format!("{rows} x {width} {bits}{from}, {patches} patched")
         }
+        Mode::Varints => format!("{rows} varints"),
     }
 }
 

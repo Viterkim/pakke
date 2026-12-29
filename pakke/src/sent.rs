@@ -1,9 +1,11 @@
+use crate::Pak;
 use alloc::vec::Vec;
 use core::{fmt::Debug, ops::DerefMut};
 
 /// [`encode`](crate::encode()) returns either `Vec<u8>` or `PakSecretBytes`. Borrow both as `&[u8]` in generic code.
 pub trait SentBytes:
     DerefMut<Target = [u8]>
+    + Pak
     + AsRef<[u8]>
     + Eq
     + PartialEq<[u8]>
@@ -78,6 +80,15 @@ impl SentBytes for crate::PakSecretBytes {
         Self::into_unwiped_vec(self)
     }
 }
+
+#[diagnostic::on_unimplemented(
+    message = "a `{B}` isn't the buffer for this message",
+    label = "`encode` gives this one a `{Self}`",
+    note = "a message with a secret goes in a `PakSecretBytes`, all others in a `Vec<u8>`",
+    note = "in a generic function say which one you want, `T: Encode<Bytes = Vec<u8>>`"
+)]
+pub trait FitsIn<B> {}
+impl<B: SentBytes> FitsIn<B> for B {}
 
 // The derive can't assume `Vec` means `alloc::vec::Vec`.
 #[doc(hidden)]

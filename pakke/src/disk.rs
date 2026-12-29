@@ -32,8 +32,8 @@ const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// Writes the bytes from [`save`](crate::save()) to a temporary file and renames it over the old one.
 /// A crash leaves the old or the new file intact. With [`PakReason::NotFlushed`] the new file is already there.
 ///
-/// Creates missing directories. Each save cleans up temporary files like `.settings.pak.pakke-..`
-/// once they're a day old.
+/// Creates missing directories and tries to remove temporary files like `.settings.pak.pakke-..`
+/// older than a day.
 /// On Unix new files are private. Replacing a file keeps its permissions, minus the group bits if we
 /// can't keep the old group.
 ///
@@ -47,7 +47,7 @@ pub fn save_file<T: Encode>(path: impl AsRef<Path>, value: &T) -> Result<(), (Pa
     }
 }
 
-/// Like [`load`](crate::load()) from disk. A missing file gives you [`PakReason::NoFile`].
+/// Like [`load`](crate::load()) from disk. Returns [`PakReason::NoFile`] if the file is missing.
 ///
 /// With `#[pak(max_len = ..)]` on the type, allows up to 16 MiB extra for the header and shape.
 #[track_caller]
@@ -281,7 +281,6 @@ fn replace(temp: &Path, path: &Path) -> Result<(), Error> {
     }
 }
 
-// Windows access denied and sharing violation.
 fn is_sharing_error(error: &Error) -> bool {
     matches!(error.raw_os_error(), Some(5 | 32))
 }
@@ -322,7 +321,6 @@ fn flush(folder: &Path) -> Result<(), Error> {
         folder => folder?,
     };
     match folder.sync_all() {
-        // Some network drives only support syncing files.
         Err(error)
             if matches!(
                 error.kind(),

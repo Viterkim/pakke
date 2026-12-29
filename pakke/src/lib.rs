@@ -5,6 +5,8 @@
 
 extern crate alloc;
 extern crate self as pakke;
+#[cfg(test)]
+extern crate std;
 
 #[doc = include_str!("../docs/format.md")]
 pub mod format {}
@@ -28,6 +30,8 @@ mod file;
 mod flow;
 mod guard;
 mod impls;
+mod limits;
+mod longest;
 mod most;
 mod old_shape;
 #[cfg(feature = "zeroize")]
@@ -43,7 +47,10 @@ mod secret_bytes;
 mod sent;
 mod shape;
 mod table;
+#[cfg(all(test, feature = "macros"))]
+mod test;
 mod types;
+mod weigh;
 
 #[cfg(feature = "std")]
 pub use assert_shape::{assert_bytes, assert_shape};
@@ -53,13 +60,13 @@ pub use decode::decode;
 pub use decode::decode_derived;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub use disk::{load_file, save_file};
-pub use encode::{Message, encode, encode_into, encoded_len};
+pub use encode::{Message, encode, encode_into, encode_to_sign, encoded_len};
 pub use error::{PakError, PakFailure, PakField, PakReason};
 #[cfg(feature = "std")]
 pub use explain::{explain, explain_bytes};
 pub use file::{load, save, save_cache};
 #[doc(hidden)]
-pub use flow::{Failed, Sink, Source, get_max, put_max};
+pub use flow::{Failed, Sink, Source};
 #[doc(hidden)]
 pub use guard::{
     Blank, Fallback, Field, Guard, NoBlank, ReadIf, Readable, SentOnly, check_field, check_read,
@@ -71,6 +78,10 @@ pub use guard::{
     Dropped, FieldList, FieldPieces, FieldSecret, Hides, KeepsBytes, NotZeroize, Open, Wipe, Wiped,
     check_open, check_secret_declared, check_wiped, has_marks,
 };
+pub use impls::PakBytes;
+#[doc(hidden)]
+pub use limits::{Limited, Limits, MessageMax, Part, Place};
+pub use longest::longest_len;
 pub use most::max_len;
 #[doc(hidden)]
 pub use most::{Held, Most};
@@ -88,18 +99,20 @@ pub use pakke_macros::Pak;
 pub use secret::{Secret, redact};
 #[cfg(feature = "zeroize")]
 pub use secret_bytes::PakSecretBytes;
-pub use sent::SentBytes;
 #[cfg(feature = "zeroize")]
 #[doc(hidden)]
 pub use sent::check_sent_as;
+pub use sent::{FitsIn, SentBytes};
 #[doc(hidden)]
 pub use sent::{PlainBytes, check_unmarked};
 #[doc(hidden)]
 pub use shape::{Parts, Shape, marker};
-pub use shape::{shape, shape_names};
+pub use shape::{protocol, shape, shape_names};
 #[doc(hidden)]
 pub use table::{Slots, Walk, write::Block};
 pub use types::{Encode, Pak, Reader, Writer};
+#[doc(hidden)]
+pub use weigh::Weight;
 #[cfg(feature = "zeroize")]
 #[doc(hidden)]
 pub use zeroize::Zeroize;
@@ -107,11 +120,12 @@ pub use zeroize::Zeroize;
 use decode::read_varint;
 use encode::{Buffer, length_of, varint};
 use flow::{Entry, Fill, Number};
+use limits::Holds;
+use longest::Longest;
 #[cfg(feature = "zeroize")]
 use pieces::Piece;
 use table::{Kind, Lane};
 
-// Decode allows twice as much memory because an `Arc` or `HashMap` can cost more on the receiving end.
 const FREE_MEMORY: usize = 8 << 20;
 const MEMORY_PER_BYTE: usize = 256;
 // Four bytes can ask for 16 million calls on empty values.
@@ -119,6 +133,7 @@ const CALL_MEMORY: usize = 32;
 
 const PADDING: &[u8] = b"pad";
 
+#[cfg(feature = "std")]
 const WHOLE: &str = "bytes in the message";
 const ITEMS: &str = "items in the message";
 
@@ -237,7 +252,6 @@ const fn align_size(size: usize, align: usize) -> usize {
     }
 }
 
-// Allow for 24 KB recursive values on a 512 KiB release stack or a 2 MiB debug stack.
 const fn levels<T: Encode>() -> usize {
     let levels = T::STACK / LEVEL_BYTES;
     if levels > MAX_DEPTH / 2 {
@@ -266,7 +280,6 @@ const fn slot<T: Encode>() -> usize {
     if size > 8 { size } else { 8 }
 }
 
-// A handwritten `INLINE` can underestimate the size of the type.
 const fn inline<T: Encode>() -> usize {
     let size = size_of::<T>();
     if size > T::INLINE && !T::BORROWS {
@@ -280,20 +293,6 @@ fn memory_budget(bytes: usize) -> u64 {
         .saturating_mul(MEMORY_PER_BYTE as u64)
         .saturating_add(FREE_MEMORY as u64)
         .saturating_mul(2)
-}
-
-#[doc(hidden)]
-#[diagnostic::on_unimplemented(
-    message = "`max_len` works on `Vec`, `String`, `ArrayVec`, `ArrayString`, `Zeroizing`, paths, slices or strings in `Box`, `Arc`, `Rc` or `Cow`, and an `Option` of those",
-    label = "`{Self}` isn't one of them"
-)]
-pub trait MaxLen: sealed::Sealed + Encode {
-    const HELD: Held;
-}
-
-// A handwritten `MaxLen` impl could skip the length check.
-mod sealed {
-    pub trait Sealed {}
 }
 
 #[inline]

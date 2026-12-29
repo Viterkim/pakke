@@ -16,17 +16,16 @@ use core::mem;
 
 const NODE_MEMORY: usize = 256;
 
-// `Vec<Option<Box<Next>>>` is four levels in a shape and two in a message.
 const MAX_SHAPE_DEPTH: usize = 2 * MAX_DEPTH;
 
 #[derive(Clone)]
 pub struct Node<'t> {
     pub form: Form,
     pub label: &'t str,
-    // For structs and enums this limits the whole message in bytes.
     pub max_len: usize,
     pub max_items: usize,
     pub is_alias: bool,
+    pub message: Option<usize>,
     pub variants: Vec<Variant<'t>>,
     pub columns: Option<usize>,
     pub size: Option<usize>,
@@ -80,6 +79,11 @@ impl Node<'_> {
         self.label == "Option"
     }
 
+    #[cfg(feature = "std")]
+    pub fn has_messages(&self) -> bool {
+        matches!(self.label, "tuple" | "Result")
+    }
+
     pub fn single_chunk(&self) -> bool {
         match self.form {
             Form::Number(number) => number.bits <= 64 && !self.is_alias,
@@ -101,7 +105,6 @@ impl Node<'_> {
         self.label.split_once('<').map_or("", |(_, args)| args)
     }
 
-    // Only builtins like `std::Range` keep the module path here.
     pub fn is_derived(&self) -> bool {
         let name = self.label.split('<').next().unwrap_or_default();
         self.is_named() && !name.contains("::")
@@ -134,6 +137,10 @@ impl Node<'_> {
 
 pub fn written(nodes: &[Node<'_>], index: usize) -> String {
     let node = &nodes[index];
+    if let Some(message) = node.message {
+        return format!("PakBytes<{}>", written(nodes, message));
+    }
+
     let parts = node.variants.iter().flat_map(|variant| &variant.parts);
     let parts = || {
         let parts: Vec<_> = parts.map(|part| written(nodes, part.node)).collect();
@@ -168,6 +175,14 @@ pub fn written(nodes: &[Node<'_>], index: usize) -> String {
 pub struct Variant<'t> {
     pub name: &'t str,
     pub parts: Vec<Part<'t>>,
+}
+impl<'t> Variant<'t> {
+    fn single(name: &'t str, node: usize) -> Self {
+        Self {
+            name,
+            parts: vec![Part { name: "", node }],
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -262,7 +277,6 @@ pub enum What {
     Char,
 }
 
-// The shape stores just the name for these two.
 const IP_ADDR: &str = "\
 enum IpAddr
 IpAddr::V4
@@ -384,6 +398,7 @@ impl<'t> Lines<'t, '_> {
             max_len,
             max_items,
             is_alias,
+            message: None,
             variants: Vec::new(),
             columns: None,
             size: None,
@@ -478,6 +493,12 @@ impl<'t> Lines<'t, '_> {
             }
             "Box" => Form::Boxed,
             "Vec" | "VecDeque" => Form::List,
+            "PakBytes" => {
+                self.nodes[index].message = Some(self.child(path, "message")?);
+
+                let item = Variant::single("item", self.ty("", "u8")?);
+                return Ok((Form::List, vec![item]));
+            }
             "HashSet" => Form::Set,
             _ => {
                 if label.starts_with("ArrayString<") {
@@ -489,7 +510,6 @@ impl<'t> Lines<'t, '_> {
                 if let Some((kind, name)) = label.split_once(' ')
                     && matches!(kind, "struct" | "enum")
                 {
-                    // Both an empty path and a tuple index restart at the first named type.
                     let path = match path.bytes().all(|byte| byte.is_ascii_digit()) {
                         true => name_of(name),
                         false => path,
@@ -523,7 +543,6 @@ impl<'t> Lines<'t, '_> {
     ) -> Result<(Form, Vec<Variant<'t>>), PakError> {
         let rest = mem::replace(&mut self.rest, text);
         let line = self.line;
-        // Avoid name clashes if the file also has its own `IpAddr`.
         let written = mem::take(&mut self.written);
         let label = self.advance();
         let known = self.inside(index, "", label)?;
@@ -592,12 +611,13 @@ impl<'t> Lines<'t, '_> {
     }
 
     fn wrapped(&mut self, parent: &str, name: &'t str) -> Result<Variant<'t>, PakError> {
+        Ok(Variant::single(name, self.child(parent, name)?))
+    }
+
+    fn child(&mut self, parent: &str, name: &str) -> Result<usize, PakError> {
         let line = self.line + 1;
         match self.part(parent)? {
-            Some(part) if part.name == name => Ok(Variant {
-                name,
-                parts: vec![Part { name: "", ..part }],
-            }),
+            Some(part) if part.name == name => Ok(part.node),
             _ => Err(wrong(line)),
         }
     }
@@ -675,7 +695,6 @@ fn size(nodes: &mut [Node<'_>], index: usize, depth: usize) -> Result<usize, Pak
     if let Some(size) = nodes[index].size {
         return Ok(size);
     }
-    // A secret can refer back to its parent, making the nesting deeper than the text.
     if depth > 4 * MAX_DEPTH {
         return Err(PakReason::TooDeep { max: MAX_DEPTH }.into());
     }
@@ -687,7 +706,6 @@ fn size(nodes: &mut [Node<'_>], index: usize, depth: usize) -> Result<usize, Pak
         Form::Boxed => 4,
         Form::Text | Form::List | Form::Set | Form::Map => 8,
         Form::Handwritten => 0,
-        // `charge_variant` counts the fields of the selected variant.
         Form::Enum => 1,
         Form::Struct | Form::Secret | Form::Array(_) => {
             let mut sum = 0usize;

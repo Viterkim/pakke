@@ -4,7 +4,7 @@ Pakke is a simple binary encoding/decoding library for going FAAST (and being sm
 
 ```toml
 [dependencies]
-pakke = "0.0.3"
+pakke = "0.0.4"
 ```
 
 [Examples / usage patterns](pakke/docs/examples.md)
@@ -45,25 +45,39 @@ d8 04      x: i16 = 300
 
 If you send 32 or more positions in a `Vec<Position>` we can pack each field separately. That lets us send just one `y` for 1,000 positions at the same height.
 
-The [user ids in the benchmark](extras/src/bin/data.rs) go from 1 to 1,000 in order so we just write the first id and the step (0 bits per id). The 4,096 booleans are 1 bit each plus 3 bytes for the length and column header.
+The [user ids in the benchmarks](extras/src/user.rs) start at 1 and go up by 1. We just write the first id and the step (0 bits per id). The 4,096 booleans are 1 bit each plus 2 bytes for the length.
 
 ```text
 1,000 users          Bytes       Encode       Decode
-pakke               30,010     17.06 µs     94.73 µs
-bitcode             35,481     11.68 µs     93.58 µs
-postcard            42,018     22.50 µs    118.68 µs
-bincode             42,646     25.41 µs    128.70 µs
-rkyv                80,024     26.63 µs     97.46 µs
-wincode             81,401     13.63 µs    104.37 µs
+pakke               30,010     15.10 µs     72.97 µs
+bitcode             35,481      9.53 µs     70.81 µs
+postcard            42,018     18.00 µs     90.52 µs
+bincode             42,646     20.22 µs     99.39 µs
+rkyv                80,024     21.35 µs     74.75 µs
+wincode             81,401     10.66 µs     79.27 µs
 
 4,096 booleans       Bytes       Encode       Decode
-pakke                  515      0.16 µs      0.12 µs
-bitcode                516      0.21 µs      0.28 µs
-wincode              4,104      0.06 µs      0.53 µs
-rkyv                 4,104      0.08 µs      0.73 µs
-bincode              4,099      1.97 µs      2.90 µs
-postcard             4,098      2.10 µs      2.88 µs
+pakke                  514      0.14 µs      0.10 µs
+bitcode                516      0.18 µs      0.23 µs
+wincode              4,104      0.04 µs      0.43 µs
+rkyv                 4,104      0.06 µs      0.64 µs
+bincode              4,099      1.61 µs      2.54 µs
+postcard             4,098      1.81 µs      2.48 µs
 ```
+
+[Extra memory while encoding](extras/README.md#memory) on Linux, including the message.
+
+```text
+1,000,000 users   Peak   Message
+pakke            27 MB     26 MB
+postcard         46 MB     46 MB
+bincode          49 MB     49 MB
+musli            55 MB     55 MB
+bitcode          94 MB     41 MB
+rkyv            104 MB     92 MB
+```
+
+At 1,000 users bincode asks for less heap than we do.
 
 ## Shape test
 
@@ -87,7 +101,9 @@ Check that old programs can still read these. If you meant it, delete positions.
 
 [`load_file`](#save-a-file) can read the fields by name. `decode` would get the wrong numbers without an error.
 
-You can test both directions with `pakke::assert_shape::<(ToServer, ToClient)>("messages.txt")` and compare `pakke::shape::<(ToServer, ToClient)>()` when you connect (different versions can have the same shape).
+Test both directions with `pakke::assert_shape::<(ToServer, ToClient)>("messages.txt")`.
+
+Compare `pakke::protocol::<(ToServer, ToClient)>()` when you connect. Two versions of pakke can agree on the shape and disagree on how to unpack a list.
 
 ## Save a file
 

@@ -36,7 +36,9 @@ mod lists;
 mod maps;
 mod numbers;
 mod options;
+mod pak_bytes;
 mod refs;
 mod text;
 
 pub use lists::{array, wrong_length};
+pub use pak_bytes::PakBytes;

@@ -13,7 +13,6 @@ use crate::{
 use alloc::{collections::BTreeSet, format, vec, vec::Vec};
 use core::{mem, ops::Range, slice};
 
-// A list of enums containing structs with optional fields still counts as a single level.
 pub const CALLS: usize = 6;
 const MAX_CALLS: usize = CALLS * MAX_DEPTH;
 
@@ -28,9 +27,6 @@ const DEFAULT: usize = 32;
 
 // A tiny file can need a million copies of a new field's default.
 pub const NEW_MEMORY: usize = 256 << 20;
-
-// Smallest `MIN_ROWS` outside arrays.
-const PACKS: usize = 16;
 
 const SMALL: usize = 256;
 
@@ -49,7 +45,6 @@ pub struct Convert<'p, 'a> {
     pub seen: Vec<bool>,
     pub change_ids: Vec<usize>,
     pub resets: usize,
-    // After a reset we still have to read past the old value.
     pub needs_reset: bool,
     pub check_fields: bool,
     pub keys: Vec<Range<usize>>,
@@ -78,7 +73,6 @@ struct Checkpoint {
 
 pub struct Move {
     bytes: Range<usize>,
-    // Nested moves immediately precede the outer move, starting here.
     inside: usize,
     places: Vec<Range<usize>>,
 }
@@ -255,7 +249,6 @@ impl<'a> Convert<'_, 'a> {
         }
     }
 
-    // Moves inside a secret have to finish before we write its length.
     #[inline(never)]
     fn hidden(&mut self, item: usize, at: At<'_, 'a>) -> Result<(), PakError> {
         #[cfg(feature = "zeroize")]
@@ -302,13 +295,12 @@ impl<'a> Convert<'_, 'a> {
             budget: self.budget,
             depth: self.depth,
             secret: self.budget.in_secret(),
-            max_len: usize::MAX,
+            limits: None,
         };
         let tried = (hook.try_field)(at, &mut reader);
 
         let used = remaining - self.budget.remaining.get();
         self.budget.remaining.set(remaining - used / 16);
-        // The final decode reports any other error.
         if let Err(error) = tried {
             self.needs_reset = error.is_rejection();
         }
@@ -411,7 +403,6 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    // Without a surrounding `reset`, decode rejects the value.
     fn check_limit(&mut self, limit: Option<Limit>, count: usize) {
         if let Some(limit) = limit
             && count > limit.max
@@ -500,7 +491,7 @@ impl<'a> Convert<'_, 'a> {
         }
 
         let is_array = matches!(self.plan.steps[item], Step::Array { list: None, .. });
-        self.packs |= count >= PACKS || is_array && count > 0;
+        self.packs |= count > 1 || is_array && count > 0;
     }
 
     fn add_memory(&mut self, memory: usize) -> usize {
@@ -543,7 +534,7 @@ impl<'a> Convert<'_, 'a> {
             At::Row(_) => return Err(misplaced()),
         };
 
-        // Skipping a secret still leaves it in the input.
+        // Mark the writer even if we skip this field. `Migration::convert` uses that flag to redact the input.
         #[cfg(feature = "zeroize")]
         self.writer.mark_secret();
         if keep {
@@ -673,7 +664,6 @@ impl<'a> Convert<'_, 'a> {
 
     pub fn finish(mut self) -> Result<ConvertedRow, PakError> {
         let mut changes: Vec<PakChange> = Vec::new();
-        // `Ok` and `Err` share a path and can report the same change.
         let mut reported = BTreeSet::new();
         self.change_ids.sort_unstable();
         for change in mem::take(&mut self.change_ids) {
@@ -774,7 +764,6 @@ impl<'a> Convert<'_, 'a> {
         Ok(())
     }
 
-    // Removing a field can make distinct keys equal.
     #[inline(never)]
     fn keyed_list(
         &mut self,
@@ -828,7 +817,6 @@ impl<'a> Convert<'_, 'a> {
         }
 
         self.enter(1)?;
-        // `open_list` already charged for all the rows in a column.
         if let Within::Message(_) = from {
             self.charge_rows(list.old, count)?;
         }
@@ -1027,7 +1015,6 @@ impl<'a> Convert<'_, 'a> {
                     self.writer.bytes.push(0);
                     self.put_number(item, value)?;
 
-                    // A u128 needs at most 19 bytes, so the length fits in one byte.
                     let length = self.writer.bytes.len() - start - 1;
                     self.writer.bytes[start] = length as u8;
                     return Ok(());

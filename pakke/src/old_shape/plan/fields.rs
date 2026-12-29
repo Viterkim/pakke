@@ -136,7 +136,6 @@ impl Planner<'_> {
         places: &[Option<usize>],
     ) -> Result<Fields, PakError> {
         let hook = pair.new.and_then(|new| self.types.hooks[new]);
-        // An `Option<T>` hook has the field names of `T`.
         let hook = hook.filter(|_| new.parts.iter().all(|part| !part.name.is_empty()));
         let holder = pair.new.map(|new| &self.new[new]);
         let holder = holder.filter(|holder| holder.is_derived());
@@ -237,7 +236,6 @@ impl Planner<'_> {
                 tag,
             );
             let reason = format!("isn't in what's saved, {hint_text}");
-            // A missing default shouldn't reset the whole struct.
             fields
                 .missing
                 .push(self.unrecoverable(link, &path, reason)?);

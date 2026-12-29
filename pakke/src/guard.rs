@@ -1,6 +1,6 @@
 use super::{Encode, Failed, Pak, Parts, Source};
 #[cfg(feature = "zeroize")]
-use super::{Piece, Secret, SentBytes, slot};
+use super::{PakBytes, Piece, Secret, SentBytes, slot};
 #[cfg(feature = "zeroize")]
 use alloc::vec::Vec;
 use core::{
@@ -74,7 +74,6 @@ pub trait Fallback: Sized {
 }
 impl<T> Fallback for Guard<'_, T> {}
 
-// Method lookup delays the error for a hidden reference until you try to decode.
 pub struct Field<T, P = ()>(PhantomData<(T, P)>);
 impl<T, P> Field<T, P> {
     pub const NEW: Self = Self(PhantomData);
@@ -241,6 +240,16 @@ pub struct Wiped<T>(PhantomData<T>);
 #[cfg(feature = "zeroize")]
 impl<T: Wipe> Wiped<T> {
     pub const WIPED: bool = true;
+}
+#[cfg(feature = "zeroize")]
+impl<T: Encode> Wiped<PakBytes<T>> {
+    pub const WIPED: bool = {
+        assert!(
+            PakBytes::<T>::SECRET,
+            "this `PakBytes<T>` already holds a plain `Vec<u8>`. Put `#[pak(secret)]` on `T` or on a field in it too"
+        );
+        true
+    };
 }
 #[cfg(feature = "zeroize")]
 pub trait NotZeroize {

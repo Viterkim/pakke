@@ -4,7 +4,7 @@ use crate::{
     table::{Columns, Group},
 };
 #[cfg(feature = "std")]
-use crate::{Encode, Shape, Writer, explain::reason};
+use crate::{Encode, Limits, Shape, Writer, encode::Effort, explain::reason};
 #[cfg(feature = "std")]
 use alloc::format;
 use alloc::{
@@ -72,7 +72,7 @@ impl Hook {
     #[cfg(feature = "std")]
     fn try_default(&self, (variant, field): (usize, usize)) -> DefaultCheck {
         let mut writer = Writer {
-            plain: true,
+            effort: Effort::Rows,
             ..Writer::inside(0)
         };
         let mut defaults = Defaults {
@@ -81,7 +81,6 @@ impl Hook {
             fields: &mut [(field, 0..0)],
             failed: None,
         };
-        // A default can depend on initialization in `main`, which tests skip.
         let result = catch_unwind(AssertUnwindSafe(|| (self.defaults)(&mut defaults)));
         match result {
             Ok(Ok(())) => DefaultCheck::Valid,
@@ -129,7 +128,7 @@ impl Hook {
             address(self.columns as *const ()),
             address(self.try_field as *const ()),
         ];
-        (self.defaulted, self.resets, self.was, functions)
+        (self.defaulted, self.resets, self.was, self.skips, functions)
     }
 }
 
@@ -137,6 +136,7 @@ type Id = (
     &'static [(usize, usize)],
     &'static [(usize, usize)],
     Was,
+    bool,
     [usize; 3],
 );
 
@@ -306,7 +306,6 @@ impl<'h, 't> Hooks<'h, 't> {
         }
         if self.nodes[index].form == Form::Secret {
             self.in_secret = true;
-            // A type marked `#[pak(secret)]` represents both the wrapper and its contents.
             if is_secret {
                 index = self.claim(Some((index, 0, 0)), &id);
             }
@@ -357,7 +356,7 @@ impl Shape for Hooks<'_, '_> {
 
     fn end_variant(&mut self) {}
 
-    fn field<T: Encode>(&mut self, name: &str, _: Option<usize>) {
+    fn field<T: Encode>(&mut self, name: &str, _: Option<&'static Limits>) {
         self.item::<T>(name);
     }
 }

@@ -1,56 +1,18 @@
 use super::{
-    Encode, Guard, Kind, Lane, MaxLen, Pak, PakError, Reader, Slots, Writer, allowed, table::write,
-    types::Budget,
+    Encode, Guard, Kind, Lane, Limited, Pak, PakError, Reader, Slots, Writer, allowed,
+    table::write, types::Budget,
 };
 use alloc::vec::Vec;
-use core::{marker::PhantomData, mem};
 
-// In `Option<Vec<String>>`, `max_len` counts strings and expires even on `None`.
-#[cfg_attr(fast, inline(always))]
-pub fn put_max<T: MaxLen, S: Sink>(
-    sink: &mut S,
-    max: usize,
-    put: impl FnOnce(&mut S) -> Result<(), PakError>,
-) -> Result<(), PakError> {
-    struct Restore<'s, S: Sink>(&'s mut S, usize);
-    impl<S: Sink> Drop for Restore<'_, S> {
-        fn drop(&mut self) {
-            *self.0.max() = self.1;
-        }
-    }
-
-    let outer = *sink.max();
-    *sink.max() = outer.min(max);
-    put(Restore(sink, outer).0)
-}
-
-#[cfg_attr(fast, inline(always))]
-pub fn get_max<'a, T: MaxLen, S: Source<'a>, R>(
-    source: &mut S,
-    max: usize,
-    get: impl FnOnce(&mut S) -> Result<R, Failed>,
-) -> Result<R, Failed> {
-    struct Restore<'s, 'a, S: Source<'a>>(&'s mut S, usize, PhantomData<&'a ()>);
-    impl<'a, S: Source<'a>> Drop for Restore<'_, 'a, S> {
-        fn drop(&mut self) {
-            *self.0.max() = self.1;
-        }
-    }
-
-    let outer = *source.max();
-    *source.max() = outer.min(max);
-    get(Restore(source, outer, PhantomData).0)
-}
-
-pub trait Sink: Sized {
+pub trait Sink: Limited {
     type Outer;
-
-    fn max(&mut self) -> &mut usize;
 
     #[cfg_attr(fast, inline(always))]
     fn check_max(&mut self, count: usize, unit: &'static str) -> Result<(), PakError> {
-        let max = mem::replace(self.max(), usize::MAX);
-        allowed(count, max, unit)
+        match *self.limits() {
+            Some(limits) => allowed(count, limits.max_len, unit),
+            None => Ok(()),
+        }
     }
 
     fn sized(
@@ -62,7 +24,21 @@ pub trait Sink: Sized {
 
     fn charge(&mut self, bytes: usize);
 
+    #[inline]
+    fn unsignable(&mut self, _why: impl FnOnce() -> PakError) -> Result<(), PakError> {
+        Ok(())
+    }
+
     fn foreign<R>(&mut self, run: impl FnOnce() -> R) -> R;
+
+    fn aside<R>(&mut self, run: impl FnOnce() -> R) -> R {
+        self.foreign(run)
+    }
+
+    #[inline]
+    fn is_counted(&mut self, _most: usize) -> bool {
+        false
+    }
 
     fn number<N: Number>(&mut self, value: N);
 
@@ -94,14 +70,14 @@ pub trait Sink: Sized {
         Ok(())
     }
 
-    fn text(&mut self, text: &str) -> Result<(), PakError>;
+    fn text(&mut self, text: &str, room: usize) -> Result<(), PakError>;
 
     fn list<T: Encode>(&mut self, values: &[T], item: usize) -> Result<(), PakError>;
 
     fn entries<E: Entry>(
         &mut self,
         count: usize,
-        entries: impl Iterator<Item = E>,
+        entries: impl Iterator<Item = E> + Clone,
         item: usize,
     ) -> Result<(), PakError>;
 
@@ -117,17 +93,17 @@ pub trait Sink: Sized {
 // Keep the error in `Budget` so small fields still fit in registers on success.
 pub struct Failed;
 
-pub trait Source<'a>: Sized {
+pub trait Source<'a>: Limited {
     type Outer;
 
     fn budget(&self) -> &'a Budget;
 
-    fn max(&mut self) -> &mut usize;
-
     #[cfg_attr(fast, inline(always))]
     fn check_max(&mut self, count: usize, unit: &'static str) -> Result<(), Failed> {
-        let max = mem::replace(self.max(), usize::MAX);
-        self.check(self.budget().within(count, max, unit))
+        match *self.limits() {
+            Some(limits) => self.check(self.budget().within(count, limits.max_len, unit)),
+            None => Ok(()),
+        }
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -186,7 +162,11 @@ pub trait Source<'a>: Sized {
         Ok(values)
     }
 
-    fn fill<T: Pak>(&mut self, into: &mut impl Fill<T>, item: usize) -> Result<usize, Failed>;
+    fn raw_bytes(&mut self) -> Result<Option<&'a [u8]>, Failed> {
+        Ok(None)
+    }
+
+    fn fill<T: Pak, F: Fill<T>>(&mut self, into: &mut F, item: usize) -> Result<usize, Failed>;
 
     fn boxed<T: Pak>(&mut self) -> Result<T, Failed>;
 
@@ -199,6 +179,7 @@ pub trait Source<'a>: Sized {
 
 pub trait Fill<T> {
     const LIST: bool = false;
+    const ROOM: usize = usize::MAX;
 
     fn reserve(&mut self, count: usize) -> Result<(), PakError>;
 
@@ -214,7 +195,7 @@ pub trait Entry {
 
     fn put_entry(self, sink: &mut impl Sink) -> Result<(), PakError>;
 
-    fn put_row(self, table: &mut write::Table, depth: usize) -> Result<(), PakError>;
+    fn put_row(self, table: &mut write::Table, at: write::At<'_>) -> Result<(), PakError>;
 }
 impl<T: Encode> Entry for &T {
     type Row = T;
@@ -225,8 +206,8 @@ impl<T: Encode> Entry for &T {
     }
 
     #[cfg_attr(fast, inline(always))]
-    fn put_row(self, table: &mut write::Table, depth: usize) -> Result<(), PakError> {
-        T::put_rows(core::slice::from_ref(self), table, depth)
+    fn put_row(self, table: &mut write::Table, at: write::At<'_>) -> Result<(), PakError> {
+        T::put_rows(core::slice::from_ref(self), table, at)
     }
 }
 
@@ -235,6 +216,7 @@ pub trait Number: Pak + Copy {
 
     const KIND: Kind;
     const LIST: Kind = Self::KIND;
+    const RAW: u8 = 8 * Self::LIST.bytes;
     const ZERO: Self;
 
     fn lane(self) -> Self::Lane;

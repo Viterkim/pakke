@@ -3,7 +3,8 @@ use super::{
     misplaced, table_memory,
 };
 use crate::{
-    Failed, Fill, Guard, Number, Pak, PakError, Reader, Source, deeper, impls, types::Budget,
+    Encode, Failed, Fill, Guard, Limited, Limits, Number, Pak, PakError, Reader, Source, deeper,
+    impls, types::Budget,
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::{cell::Cell, mem};
@@ -21,6 +22,7 @@ pub struct Table<'a> {
     memory: usize,
     pub budget: &'a Budget,
     depth: usize,
+    pub limits: Option<&'static Limits>,
 }
 
 pub struct Scatter<'t, 'a> {
@@ -32,7 +34,7 @@ pub struct Scatter<'t, 'a> {
     row: usize,
     budget: &'a Budget,
     depth: usize,
-    max_len: usize,
+    limits: Option<&'static Limits>,
 }
 
 impl<'a> Table<'a> {
@@ -48,6 +50,7 @@ impl<'a> Table<'a> {
             memory: 0,
             budget,
             depth,
+            limits: None,
         }
     }
 
@@ -149,7 +152,7 @@ impl<'a> Table<'a> {
             row,
             budget: self.budget,
             depth: self.depth,
-            max_len: usize::MAX,
+            limits: self.limits,
         })
     }
 
@@ -165,6 +168,10 @@ impl<'a> Table<'a> {
             return self.read_blocks(count, into);
         }
 
+        let limits = match const { T::PLACE.is_limited() } {
+            true => self.limits,
+            false => None,
+        };
         while count > 0 {
             if self.row == BLOCK {
                 self.budget.check(self.refill())?;
@@ -186,7 +193,7 @@ impl<'a> Table<'a> {
                     row,
                     budget: self.budget,
                     depth: self.depth,
-                    max_len: usize::MAX,
+                    limits,
                 };
                 let added = T::get_with(&mut source, |value| into.add(value))?;
                 self.budget.check(added)?;
@@ -214,7 +221,6 @@ impl<'a> Table<'a> {
             let (budget, depth) = (self.budget, self.depth);
             let first_error = &Cell::new(None);
 
-            // `add_all` needs an exact count, so even failed rows need a placeholder.
             let added = into.add_all((self.row..self.row + rows).map(move |row| {
                 let mut source = Scatter {
                     units,
@@ -225,7 +231,7 @@ impl<'a> Table<'a> {
                     row,
                     budget,
                     depth,
-                    max_len: usize::MAX,
+                    limits: None,
                 };
                 if let Ok(value) = T::get_from(&mut source) {
                     return value;
@@ -379,14 +385,16 @@ impl<'t, 'a> Scatter<'t, 'a> {
     }
 
     #[cfg_attr(fast, inline(always))]
-    fn list_group(&mut self) -> Result<Option<(&'t mut Table<'a>, usize)>, Failed> {
+    fn list_group<T: Encode>(&mut self) -> Result<Option<(&'t mut Table<'a>, usize)>, Failed> {
         let count = self.length("values")?;
         if count == 0 {
             let _ = self.groups.split_off_first_mut();
             return Ok(None);
         }
 
-        Ok(Some((self.group()?, count)))
+        let table = self.group()?;
+        table.limits = self.limits.and_then(Limits::row::<T>);
+        Ok(Some((table, count)))
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -394,6 +402,12 @@ impl<'t, 'a> Scatter<'t, 'a> {
         let length = self.lane::<u32>()? as usize;
         self.check_max(length, unit)?;
         Ok(length)
+    }
+}
+impl Limited for Scatter<'_, '_> {
+    #[cfg_attr(fast, inline(always))]
+    fn limits(&mut self) -> &mut Option<&'static Limits> {
+        &mut self.limits
     }
 }
 impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
@@ -404,11 +418,6 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
         self.budget
     }
 
-    #[cfg_attr(fast, inline(always))]
-    fn max(&mut self) -> &mut usize {
-        &mut self.max_len
-    }
-
     #[inline]
     fn sized(&mut self) -> Result<Reader<'a>, Failed> {
         let length = self.lane::<u32>()? as usize;
@@ -417,7 +426,7 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
             .split_off_first_mut()
             .ok_or_else(|| self.budget.fail(misplaced()))?;
 
-        reader.max_len = self.max_len;
+        reader.limits = self.limits;
         self.budget.check(reader.next(length))
     }
 
@@ -474,7 +483,7 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
             .and_then(Option::as_deref_mut)
             .ok_or_else(|| self.budget.fail(misplaced()))?;
         let mut inner = table.next(slots)?;
-        inner.max_len = self.max_len;
+        inner.limits = self.limits;
 
         Ok(mem::replace(self, inner))
     }
@@ -493,7 +502,6 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
             .split_off_first_mut()
             .ok_or_else(|| self.budget.fail(misplaced()))?;
 
-        // A row can split a character even when the whole column is valid UTF8.
         let Some((value, rest)) = text.split_at_checked(length) else {
             return Err(self.fail(PakError::invalid(
                 "a text this long ends in the middle of a letter",
@@ -506,33 +514,35 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
 
     #[cfg_attr(fast, inline(always))]
     fn list<T: Pak>(&mut self, _: usize, wipe: fn(&mut Vec<T>, bool)) -> Result<Vec<T>, Failed> {
-        let Some((table, count)) = self.list_group()? else {
+        let Some((table, count)) = self.list_group::<T>()? else {
             return Ok(Vec::new());
         };
 
         let mut values = Vec::new();
         self.check(Fill::reserve(&mut values, count))?;
         let mut guard = Guard::new(&mut values, wipe, self.budget.in_secret());
-        T::get_rows(table, count, &mut *guard)?;
+        T::get_rows(table, count, &mut *guard)
+            .map_err(|failed| self.budget.blame_item::<T>(failed))?;
 
         guard.disarm();
         Ok(values)
     }
 
     #[cfg_attr(fast, inline(always))]
-    fn fill<T: Pak>(&mut self, into: &mut impl Fill<T>, _: usize) -> Result<usize, Failed> {
-        let Some((table, count)) = self.list_group()? else {
+    fn fill<T: Pak, F: Fill<T>>(&mut self, into: &mut F, _: usize) -> Result<usize, Failed> {
+        let Some((table, count)) = self.list_group::<T>()? else {
             return Ok(0);
         };
 
         self.check(into.reserve(count))?;
-        T::get_rows(table, count, into)?;
+        T::get_rows(table, count, into).map_err(|failed| self.budget.blame_item::<T>(failed))?;
         Ok(count)
     }
 
     #[cfg_attr(fast, inline(always))]
     fn boxed<T: Pak>(&mut self) -> Result<T, Failed> {
         let table = self.group()?;
+        table.limits = self.limits;
 
         T::get_from(&mut table.next(T::SLOTS)?)
     }
@@ -544,6 +554,7 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
         }
 
         let table = self.group()?;
+        table.limits = self.limits;
         if const { T::FLAT } {
             return T::get_some(table);
         }

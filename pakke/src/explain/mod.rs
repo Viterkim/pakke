@@ -5,7 +5,9 @@ mod print;
 mod schema;
 mod show;
 
-use crate::{Encode, Pak, PakError, PakReason, Reader, memory_budget, own_levels, types::Budget};
+use crate::{
+    Encode, Pak, PakError, PakReason, Reader, WHOLE, memory_budget, own_levels, types::Budget,
+};
 use note::SecretRanges;
 use schema::{Cover, Schema, Schemas};
 
@@ -30,11 +32,12 @@ pub fn render<T: Encode>(value: &T, snapshot: bool) -> Result<String, (PakError,
     }))
 }
 
-/// Shows which bytes belong to each field up to the end of the message or the offset where
-/// [`decode`](crate::decode()) failed.
+/// Shows which bytes belong to each field and where [`decode`](crate::decode()) failed.
+///
+/// It decodes the message first, so a handwritten decoder can run twice.
 ///
 /// A bad tag can turn a password into a username, so a secret in one variant hides text and lists
-/// in the others. On a decode error with secrets you only get names, offsets and the error.
+/// in the others. If decoding a type with secrets fails, the output can still show tags and sizes.
 pub fn explain_bytes<T: Pak>(bytes: &[u8]) -> String {
     let levels = const { own_levels::<T>() };
     Budget::with(|budget| {
@@ -52,7 +55,7 @@ fn reader<'a>(budget: &'a Budget, bytes: &'a [u8]) -> Reader<'a> {
         budget,
         depth: budget.depth.get(),
         secret: false,
-        max_len: usize::MAX,
+        limits: None,
     }
 }
 
@@ -117,7 +120,7 @@ impl DecodeError {
             .and_then(|_restore| {
                 let mut reader = reader(budget, bytes);
                 let read = || schema::read::<T>(&mut reader);
-                let result = budget.limited::<T, _>(bytes.len(), read);
+                let result = budget.limited(bytes.len(), T::message_max_in(bytes), read);
                 at = reader.position();
 
                 result?;
@@ -143,7 +146,6 @@ impl From<PakError> for Stop {
     }
 }
 
-// `decode` opens every column before it reads the first string.
 struct ColumnError {
     error: PakError,
     path: String,
@@ -180,6 +182,7 @@ struct Trace<'a> {
 pub fn reason(error: &PakError) -> String {
     match &error.reason {
         PakReason::MaxLen { count, max, unit } => format!("{count} {unit}, max {max}"),
+        PakReason::MessageTooLong { max } => format!("over {max} {WHOLE}"),
         PakReason::TooDeep { max } => format!("deeper than {max} levels"),
         PakReason::TooMuchMemory { max } => format!("over {max} bytes of memory"),
         PakReason::Allocation { error, .. } => error.to_string(),

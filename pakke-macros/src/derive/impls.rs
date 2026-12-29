@@ -1,5 +1,5 @@
 use super::{
-    Body, Member, Missing, Shape, Style,
+    Body, Limit, Member, Missing, Shape, Style,
     parse::{check_was, field_options, is_tuple_index, variant_options},
 };
 use proc_macro2::TokenStream;
@@ -47,7 +47,7 @@ impl Shape {
                     ty: field.ty,
                     skip: false,
                     marked: false,
-                    max_len: None,
+                    limit: Limit::default(),
                     check: None,
                     send_as: None,
                     missing: None,

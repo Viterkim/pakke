@@ -1,8 +1,7 @@
 use crate::{
-    Encode, Failed, Held, MaxLen, Most, Pak, PakError, Parts, Reader, Secret, Shape, Sink, Source,
+    Encode, Failed, Held, Most, Pak, PakError, Parts, Place, Reader, Secret, Shape, Sink, Source,
     Writer,
     buffer::{wipe, wipe_all},
-    sealed::Sealed,
 };
 use alloc::vec::Vec;
 use core::{
@@ -118,6 +117,8 @@ impl Encode for PakSecretBytes {
     const STACK: usize = Wire::STACK;
     const MAX_BYTES: usize = Wire::MAX_BYTES;
     const MOST: Most = Wire::MOST;
+    const PLACE: Place = Wire::PLACE;
+    const HELD: Held = Wire::HELD;
     const HANDWRITTEN: bool = false;
     const SECRET: bool = true;
     const ALIGN: usize = Wire::ALIGN;
@@ -170,8 +171,4 @@ impl Pak for PakSecretBytes {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         Self::get_from(reader).map_err(|failed| reader.why(failed))
     }
-}
-impl Sealed for PakSecretBytes {}
-impl MaxLen for PakSecretBytes {
-    const HELD: Held = Wire::HELD;
 }

@@ -1,6 +1,6 @@
 use super::{
-    Encode, Failed, Held, MaxLen, Most, Pak, PakError, PakReason, PakSecretBytes, Parts, Piece,
-    Reader, Shape, Sink, Source, Wipe, Writer, file::has_secret, sealed::Sealed,
+    Encode, Failed, Held, Holds, Longest, Most, Pak, PakError, PakReason, PakSecretBytes, Part,
+    Parts, Piece, Place, Reader, Shape, Sink, Source, Wipe, Writer, file::has_secret,
 };
 use core::mem;
 use zeroize::{Zeroize, Zeroizing};
@@ -16,7 +16,10 @@ impl<T: Encode> Secret<T> {
 
             let start = writer.bytes.len();
             let outer = mem::replace(&mut writer.secret, true);
-            let result = value.put_open(writer);
+            let result = match writer.longest {
+                true => value.put_open(&mut Longest { writer }),
+                false => value.put_open(writer),
+            };
             writer.secret = outer;
             if let Err(error) = result {
                 return Err(redacted(error));
@@ -32,7 +35,6 @@ impl<T: Encode> Secret<T> {
     }
 }
 impl<T: Pak> Secret<T> {
-    // Derived secrets can implement `wipe` without `Zeroize`.
     pub fn get<'a, S: Source<'a>>(source: &mut S) -> Result<T, Failed> {
         Self::open(
             source,
@@ -99,6 +101,7 @@ fn redacted(mut error: PakError) -> PakError {
             };
         }
         PakReason::MaxLen { .. }
+        | PakReason::MessageTooLong { .. }
         | PakReason::TypeChanged { .. }
         | PakReason::UnsaidSecret { .. }
         | PakReason::Broken
@@ -128,7 +131,12 @@ impl<T: Encode> Encode for Secret<T> {
     const HANDWRITTEN: bool = false;
     const BORROWS: bool = T::BORROWS;
     const ALIGN: usize = T::ALIGN;
-    const MOST: Most = T::MOST.secret(T::SECRET);
+    const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+    const PLACE: Place = Place {
+        holds: Holds::Secret { has_own: T::SECRET },
+        parts: &[(Part::Inside, &T::PLACE)],
+    };
+    const HELD: Held = Held::parts(&[&T::HELD]);
 
     fn wipe(&mut self, _secret: bool) {
         (self.zeroize)(&mut self.value);
@@ -177,7 +185,12 @@ impl<T: Encode + Zeroize> Encode for Zeroizing<T> {
         false => Most::number(T::MAX_BYTES).secret(false).bytes,
     };
     const MAX_ITEMS: usize = T::MAX_ITEMS;
-    const MOST: Most = T::MOST.secret(T::SECRET);
+    const MOST: Most = Most::container(&Self::PLACE, &Self::HELD);
+    const PLACE: Place = Place {
+        holds: Holds::Secret { has_own: T::SECRET },
+        parts: &[(Part::Inside, &T::PLACE)],
+    };
+    const HELD: Held = Held::parts(&[&T::HELD]);
     const HANDWRITTEN: bool = false;
     const SECRET: bool = true;
     const BORROWS: bool = T::BORROWS;
@@ -229,11 +242,4 @@ impl<T: Pak + Zeroize> Pak for Zeroizing<T> {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
         Pak::get_from(reader).map_err(|failed| reader.why(failed))
     }
-}
-impl<T: Zeroize> Sealed for Zeroizing<T> {}
-impl<T: MaxLen + Zeroize> MaxLen for Zeroizing<T> {
-    const HELD: Held = Held {
-        secrets: T::HELD.secrets + !T::SECRET as usize,
-        ..T::HELD
-    };
 }

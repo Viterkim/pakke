@@ -1,6 +1,7 @@
-//! In `[Key; 2]` only the derive knows we can call `Key::zeroize` on the first key if the second fails.
-
-use crate::{Encode, Failed, Fill, Guard, Pak, Reader, Source, Wipe, impls::wrong_length, slot};
+use crate::{
+    Encode, Failed, Fill, Guard, Pak, Part, Reader, Source, Wipe, impls::wrong_length,
+    limits::part, slot,
+};
 use alloc::{boxed::Box, vec::Vec};
 use arrayvec::ArrayVec;
 use core::marker::PhantomData;
@@ -49,7 +50,7 @@ impl<P: Piece> Piece for Many<P> {
         }
         reader.check(reader.budget.count_items(count))?;
         reader.charge(const { slot::<P::Value>() }.saturating_mul(count))?;
-        reader.deeper::<P::Value, _>(|reader| match packed {
+        reader.rows::<P::Value, _>(|reader| match packed {
             true => P::Value::get_list(reader, count, true, Self::zero),
             false => get_all::<P>(reader, count),
         })
@@ -88,7 +89,7 @@ impl<P: Piece> Piece for Maybe<P> {
         match reader.rest.first() {
             Some(1) => {
                 reader.tag::<2, 1>()?;
-                P::get(reader).map(Some)
+                part!(Self::Value, P::Value, Part::Some, reader, P::get(reader)).map(Some)
             }
             _ => Self::Value::get_from(reader),
         }
@@ -111,7 +112,13 @@ impl<P: Piece, const N: usize> Piece for [P; N] {
             return Self::Value::get_from(reader);
         }
 
-        let mut values = get_all::<P>(reader, N)?;
+        let mut values = part!(
+            Self::Value,
+            P::Value,
+            Part::Item,
+            reader,
+            get_all::<P>(reader, N)
+        )?;
         let array = values.drain(..).collect::<ArrayVec<_, N>>().into_inner();
         values.spare_capacity_mut().zeroize();
         array.map_err(|_| reader.fail(wrong_length()))
@@ -150,7 +157,8 @@ macro_rules! tuple {
 
                 $(let mut $piece;)+
                 let guards = ($({
-                    $piece = match $piece::get(reader) {
+                    let got = part!(Self::Value, $piece::Value, Part::Index($index), reader, $piece::get(reader));
+                    $piece = match got {
                         Ok(value) => value,
                         Err(_) => return Err(reader.blame("tuple", stringify!($index))),
                     };

@@ -6,13 +6,13 @@ exclude = ["extras"]
 [workspace.package]
 license = "MIT-0"
 repository = "https://github.com/Viterkim/pakke"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 rust-version = "1.95"
 publish = true
 
 [workspace.dependencies]
-pakke-macros = { version = "=0.0.3", path = "pakke-macros" }
+pakke-macros = { version = "=0.0.4", path = "pakke-macros" }
 er = { version = "0.14", default-features = false, features = ["macros", "src_locations"] }
 proc-macro-crate = "3.5"
 proc-macro2 = "1.0"

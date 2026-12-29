@@ -27,7 +27,7 @@ pub struct Places {
     pub known: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Marks {
     pub secrets: usize,
     pub ranges: usize,
@@ -53,9 +53,15 @@ impl Buffer {
         buffer
     }
 
-    pub fn reused(bytes: Vec<u8>) -> Self {
+    /// Use `reused` if the Vec ever held secrets. Growing it can leave an unwiped copy.
+    pub fn after(bytes: Vec<u8>) -> Self {
         let mut buffer = Self::default();
         buffer.bytes = bytes;
+        buffer
+    }
+
+    pub fn reused(bytes: Vec<u8>) -> Self {
+        let mut buffer = Self::after(bytes);
         buffer.reused = true;
         buffer
     }
@@ -98,6 +104,21 @@ impl Buffer {
                     places.ranges.extend(ranges);
                 }
                 Some(_) | None => places.ranges.push(start..start + from.len()),
+            }
+        }
+    }
+
+    pub fn cut(&mut self, start: usize, end: usize, before: &Marks, after: &Marks) {
+        let length = self.len();
+        self.bytes.copy_within(end.., start);
+        self.truncate(length - (end - start));
+
+        self.secrets -= after.secrets - before.secrets;
+        if let Some(places) = &mut self.places {
+            places.known -= after.known - before.known;
+            places.ranges.drain(before.ranges..after.ranges);
+            for range in &mut places.ranges[before.ranges..] {
+                *range = range.start - (end - start)..range.end - (end - start);
             }
         }
     }

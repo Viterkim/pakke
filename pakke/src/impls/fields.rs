@@ -18,7 +18,7 @@ macro_rules! fields {
         $label:literal, $type:ident $(<$param:ident>)?, |$value:ident| {
             $($name:ident: $ty:ty = $get:expr),+ $(,)?
         }
-        $(skip($skipped:ty))? $(check $check:block)?
+        $(skip($skipped:ty))? $(check $check:block)? $(unsignable $why:literal)?
         $(wipe |$wiped:ident, $secret:ident| $wipe:block)?
         => $build:expr
     ) => {
@@ -54,6 +54,7 @@ macro_rules! fields {
             fn put_in<S: $crate::Sink>(&self, sink: &mut S) -> Result<(), $crate::PakError> {
                 let $value = self;
                 $($check)?
+                $(sink.unsignable(|| $crate::PakError::new($why))?;)?
 
                 $(
                     if let Err(error) = <$ty as $crate::Encode>::put_in($get, sink) {
@@ -105,8 +106,7 @@ fields!("std::Duration", Duration, |duration| {
 fields!("std::SystemTime", SystemTime, |time| {
     before: bool = &(*time < UNIX_EPOCH),
     offset: Duration = &time.duration_since(UNIX_EPOCH).unwrap_or_else(|error| error.duration()),
-} => {
-    // Windows rounds this to 100 ns.
+} unsignable "Windows rounds a SystemTime so not everybody gets the same bytes to sign, use the Duration since UNIX_EPOCH" => {
     let time = if before {
         UNIX_EPOCH.checked_sub(offset)
     } else {
@@ -152,6 +152,9 @@ impl Encode for SocketAddr {
 
     #[inline]
     fn put_in<S: Sink>(&self, sink: &mut S) -> Result<(), PakError> {
+        if sink.is_counted(const { Self::MOST.bytes }) {
+            return Ok(());
+        }
         match self {
             Self::V4(addr) => sink.variant::<2, 2>(0, 0, addr),
             Self::V6(addr) => sink.variant::<2, 2>(1, 1, addr),

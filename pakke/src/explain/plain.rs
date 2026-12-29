@@ -171,7 +171,6 @@ impl Trace<'_> {
         self.covered(cover, |trace| trace.fields(&variant.fields))
     }
 
-    // `explain` wrote the tag itself. Only `explain_bytes` needs to guard against a wrong tag.
     pub fn variant_cover(&mut self, ty: &Schema, tag: usize) -> Cover {
         match ty.read {
             Some(_) if cfg!(feature = "zeroize") => ty.cover(tag, &mut self.schemas),
