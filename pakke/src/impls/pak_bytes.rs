@@ -13,9 +13,9 @@ use core::{
     ops::Deref,
 };
 
-/// Pack a message once. Clones share the buffer returned by [`encode`](crate::encode()).
-/// Mark the field `#[pak(secret)]` if `T` contains a secret. The last clone drops the
-/// `PakSecretBytes` and wipes the buffer.
+/// Stores a message for reuse. Clones share the buffer returned by [`encode`](crate::encode()).
+/// Mark the field `#[pak(secret)]` if `T` contains a secret. Dropping the last handle
+/// wipes the `PakSecretBytes` buffer.
 ///
 /// A received `PakBytes<T>` can hold any bytes. The field's `max_len` counts those bytes.
 /// [`encode`](Self::encode) and [`decode`](Self::decode) check `T`'s own `max_len` and `max_items`.
@@ -32,13 +32,13 @@ impl<T: Encode> PakBytes<T> {
         encode(value).map(Self::from_bytes_unchecked)
     }
 
-    /// Keep the bytes without trying to decode them or checking `T`'s limits.
+    /// Stores the bytes without decoding them or checking `T`'s limits.
     pub fn from_bytes_unchecked(bytes: T::Bytes) -> Self {
         Self(Shared::new(bytes))
     }
 }
 impl<T: Pak> PakBytes<T> {
-    /// Decode once and keep the original bytes. Another type with the same fields can pass this check.
+    /// Decodes once and keeps the original bytes. Another type with the same fields can pass this check.
     #[track_caller]
     pub fn from_bytes(bytes: T::Bytes) -> Result<Self, (PakError, String)> {
         let mut value = decode::<T>(&bytes)?;

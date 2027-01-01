@@ -139,7 +139,7 @@ fn put_moved(
 }
 
 impl<'a> Convert<'_, 'a> {
-    // Charge first, a few bytes can ask for a billion empty rows.
+    // Charge before iterating because a few bytes can represent a billion empty rows.
     #[inline]
     pub fn charge(&mut self, count: usize) -> Result<(), PakError> {
         self.owed = self.owed.saturating_add(count);
@@ -551,7 +551,7 @@ impl<'a> Convert<'_, 'a> {
                 let length = lengths.next()? as usize;
                 let Some((value, rest)) = text.split_at_checked(length) else {
                     return Err(PakError::invalid(
-                        "a text this long ends in the middle of a letter",
+                        "string length splits a UTF8 character",
                         Some(length as u64),
                     ));
                 };
@@ -791,7 +791,7 @@ impl<'a> Convert<'_, 'a> {
 
         let collision = &self.plan.collisions[collision];
         Err(PakError::type_changed(format!(
-            "two {} in {} are the same without {}",
+            "two {} in {} become identical after removing {}",
             collision.what, collision.path, collision.without
         )))
     }
@@ -1071,7 +1071,7 @@ impl<'a> Convert<'_, 'a> {
             }
             (_, 8) => writer.bytes.push(value as u8),
             (What::Signed, 128) => writer.signed_wide(value as i128),
-            (What::Signed, _) => writer.signed(value as i64),
+            (What::Signed | What::Fixed { per: _ }, _) => writer.signed(value as i64),
             (_, 128) => writer.unsigned_wide(value),
             (What::Unsigned | What::Bool | What::Char, _) => writer.unsigned(value as u64),
         }
@@ -1107,7 +1107,7 @@ impl Number {
             At::Row(Cols::Number(lanes)) => {
                 let lane = lanes.next()?;
                 match self.what {
-                    What::Signed => {
+                    What::Signed | What::Fixed { per: _ } => {
                         let unused = 64 - self.bits;
                         ((lane << unused) as i64 >> unused) as u128
                     }
@@ -1117,7 +1117,7 @@ impl Number {
             At::Row(Cols::Wide([low, high])) => {
                 let bits = u128::from(low.next()?) | u128::from(high.next()?) << 64;
                 match self.what {
-                    What::Signed => bits >> 1 ^ (bits & 1).wrapping_neg(),
+                    What::Signed | What::Fixed { per: _ } => bits >> 1 ^ (bits & 1).wrapping_neg(),
                     What::Unsigned | What::Float | What::Bool | What::Char => bits,
                 }
             }
@@ -1137,7 +1137,7 @@ impl Number {
             (What::Float, _) => u64::from_le_bytes(reader.array()?).into(),
             (What::Signed, 8) => return Ok(reader.byte()? as i8 as u128),
             (_, 8) => reader.byte()?.into(),
-            (What::Signed, _) => {
+            (What::Signed | What::Fixed { per: _ }, _) => {
                 let value = match self.bits {
                     128 => reader.signed_wide()?,
                     _ => reader.signed()?.into(),

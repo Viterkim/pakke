@@ -204,7 +204,7 @@ fn visits() {
         if cfg!(feature = "std") {
             assert!(
                 packed.as_ref().len() <= rows.as_ref().len(),
-                "{name} got longer"
+                "{name} used more bytes with encode than with encode_to_sign"
             );
         }
 
@@ -247,7 +247,7 @@ fn visits() {
     };
     let lines = || (0..40).map(|_| Wrapped(numbers())).collect::<Vec<_>>();
     let pages: Vec<_> = (0..40).map(|_| Wrapped(lines())).collect();
-    check(&pages, 10, "in each other");
+    check(&pages, 10, "nested lists");
 
     let mut lists: Vec<_> = (0..5000).map(|_| kinds(3)).collect();
     lists[0] = kinds(60);

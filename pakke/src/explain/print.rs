@@ -187,11 +187,11 @@ impl Trace<'_> {
         match &error.reason {
             _ if self.cover == Cover::Nothing => reason(error),
             PakReason::TypeChanged { .. } | PakReason::ValueRefused { .. } => {
-                "its error can have the secret in it".into()
+                "error message hidden because it may contain a secret".into()
             }
             PakReason::Invalid { msg, .. } => msg.to_string(),
             PakReason::MaxLen { max, unit, .. } => format!("too many {unit}, max {max}"),
-            PakReason::NotSaved { .. } => "not a file from save".into(),
+            PakReason::NotSaved { .. } => "missing save header".into(),
             PakReason::TooDeep { .. }
             | PakReason::MessageTooLong { .. }
             | PakReason::TooMuchMemory { .. }

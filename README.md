@@ -4,10 +4,10 @@ Pakke is a simple binary encoding/decoding library for going FAAST (and being sm
 
 ```toml
 [dependencies]
-pakke = "0.0.4"
+pakke = "0.0.5"
 ```
 
-[Examples / usage patterns](pakke/docs/examples.md)
+[Examples](pakke/docs/examples.md)
 
 ## Encode and decode
 
@@ -43,13 +43,15 @@ d8 04      x: i16 = 300
 
 ## Size and speed
 
-If you send 32 or more positions in a `Vec<Position>` we can pack each field separately. That lets us send just one `y` for 1,000 positions at the same height.
+With 32 or more positions in a `Vec<Position>`, pakke can pack each field as a column. For 1,000 positions at the same height we send just one `y`. When the same few `u64` ids keep turning up, we can send each id once and an index per row.
+
+Plain `f32` and `f64` columns keep every bit, even when pakke packs them as integers. To round a field to hundredths, use [`#[pak(as = PakFixed<100>)]`](pakke/docs/examples.md#round-a-float).
 
 The [user ids in the benchmarks](extras/src/user.rs) start at 1 and go up by 1. We just write the first id and the step (0 bits per id). The 4,096 booleans are 1 bit each plus 2 bytes for the length.
 
 ```text
 1,000 users          Bytes       Encode       Decode
-pakke               30,010     15.10 µs     72.97 µs
+pakke               23,499     15.10 µs     72.97 µs
 bitcode             35,481      9.53 µs     70.81 µs
 postcard            42,018     18.00 µs     90.52 µs
 bincode             42,646     20.22 µs     99.39 µs
@@ -96,51 +98,65 @@ If people already have files, run it on their version first. The first run fails
 positions.txt doesn't match your types anymore
 ~ Position.x: i16 moved
 Old files can still be read
-Check that old programs can still read these. If you meant it, delete positions.txt and run the test again.
+Check that older programs can read the new messages. To accept the change, delete positions.txt and run the test again.
 ```
 
 [`load_file`](#save-a-file) can read the fields by name. `decode` would get the wrong numbers without an error.
 
-Test both directions with `pakke::assert_shape::<(ToServer, ToClient)>("messages.txt")`.
+For messages in both directions use `pakke::assert_shape::<(ToServer, ToClient)>("messages.txt")`.
 
-Compare `pakke::protocol::<(ToServer, ToClient)>()` when you connect. Two versions of pakke can agree on the shape and disagree on how to unpack a list.
+## When you connect
+
+Compare `pakke::protocol::<(ToServer, ToClient)>()` on both ends. The first line is `pakke wire 0` and the rest is the shape. It stays 0 through 0.0.x and any release can change how we pack a list, so use the same pakke on both ends.
 
 ## Save a file
 
 `save_file` includes the shape so `load_file` can read old saves when you add a field. Don't call these on the UI thread, they wait for the disk.
 
-```rust
-#[derive(Pak)]
-struct Save {
-    name: String,
+```rust,no_run
+fn write() -> Result<(), (pakke::PakError, String)> {
+    use pakke::Pak;
+
+    #[derive(Pak)]
+    struct Save {
+        name: String,
+    }
+
+    let save = Save {
+        name: "BingoManden".into(),
+    };
+
+    pakke::save_file("bingo.save", &save)?;
+    Ok(())
 }
-
-let save = Save {
-    name: "BingoManden".into(),
-};
-
-pakke::save_file("bingo.save", &save)?;
 ```
 
-```rust
-#[derive(Pak, Debug)]
-struct Save {
-    name: String,
-    #[pak(default = 80)]
-    volume: u8,
-}
+Later we add a volume setting. Old saves get the default.
 
-let (save, changes) = pakke::load_file::<Save>("bingo.save")?;
+```rust,no_run
+fn read() -> Result<(), (pakke::PakError, String)> {
+    use pakke::Pak;
 
-println!("{save:?}");
-for change in &changes {
-    println!("{change}");
+    #[derive(Pak, Debug)]
+    struct Save {
+        name: String,
+        #[pak(default = 80)]
+        volume: u8,
+    }
+
+    let (save, changes) = pakke::load_file::<Save>("bingo.save")?;
+
+    println!("{save:?}");
+    for change in &changes {
+        println!("{change}");
+    }
+    Ok(())
 }
 ```
 
 ```text
 Save { name: "BingoManden", volume: 80 }
-Save.volume is only in your type, so it got its default
+Save.volume is missing from the saved data. Pakke used the field's default
 ```
 
 If the file itself is missing you get [`PakReason::NoFile`](pakke/docs/examples.md#when-a-file-wont-load).

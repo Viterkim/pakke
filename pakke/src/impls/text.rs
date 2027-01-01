@@ -45,7 +45,7 @@ macro_rules! text {
     };
     (@read $source:ident, $n:ident) => {
         $source.text().and_then(|text| {
-            // `same_program::decode` skips max_len, the text still has to fit.
+            // `same_program::decode` skips max_len, so check the ArrayString capacity here.
             $source.check(within(text.len(), $n, "bytes"))?;
             Ok(text)
         })

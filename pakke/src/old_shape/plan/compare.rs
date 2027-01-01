@@ -39,7 +39,7 @@ impl<'p> Planner<'p> {
             (Form::Bytes(count), Form::Bytes(_)) if old.label == new.label => Step::Bytes(count),
             (Form::Struct, Form::Struct) if old.can_name_tuple(new) => self.changed(
                 pair,
-                ". A bare tuple can't say which saved field goes where",
+                ". A bare tuple has no names to match the saved fields",
             )?,
             (Form::Struct, Form::Struct)
                 if !new.is_named() && old.parts().len() != new.parts().len() =>
@@ -76,7 +76,7 @@ impl<'p> Planner<'p> {
                     && old.is_option()
                     && options(self.old, old) < options(self.new, new) =>
             {
-                self.changed(pair, ", so a None could be either of them")?
+                self.changed(pair, ". A None is ambiguous for this type")?
             }
             (Form::Enum, Form::Enum)
                 if old.label == new.label
@@ -129,7 +129,7 @@ impl<'p> Planner<'p> {
                 list: Some(self.row(pair)),
             },
             (Form::Array(_), Form::List) => {
-                self.changed(pair, &format!(", and only {} fit in there", new.max_len))?
+                self.changed(pair, &format!(", with room for {} entries", new.max_len))?
             }
             (Form::List, Form::List) if old.message.is_some() != new.message.is_some() => {
                 self.changed(pair, "")?
@@ -291,7 +291,7 @@ impl<'p> Planner<'p> {
         old: &Node<'p>,
         new: &Node<'p>,
     ) -> Result<Result<Vec<usize>, String>, PakError> {
-        let reason = "is a secret and your type has something else in it, so nobody can read it";
+        let reason = "contains a secret whose format changed. Pakke can't convert the old bytes";
         let first = (old.parts()[0].node, new.parts()[0].node);
         let mut limit_problems = Vec::new();
         let mut seen = BTreeSet::new();
@@ -348,7 +348,7 @@ impl<'p> Planner<'p> {
                     let name = type_rename_hint(old, new);
                     let (old, new) = (old.name(), new.name());
                     return Ok(Err(format!(
-                        "{reason}. In there {old} is saved and your type wants {new}{name}"
+                        "{reason}. The file stores {old}, but the decoder uses {new}{name}"
                     )));
                 }
                 if !in_order(&places) {

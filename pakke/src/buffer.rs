@@ -41,7 +41,7 @@ pub struct Buffer {
     pub places: Option<Places>,
     // `encode_into` can start with secrets already in the buffer.
     reused: bool,
-    // We may only find out we're inside a secret after truncating.
+    // The encoder can mark a secret after truncation, so remember how many bytes to wipe.
     truncated_end: usize,
     pub outer_secret: bool,
 }
@@ -53,7 +53,7 @@ impl Buffer {
         buffer
     }
 
-    /// Use `reused` if the Vec ever held secrets. Growing it can leave an unwiped copy.
+    /// Use `reused` if the Vec ever held secrets. Growing the buffer can copy bytes without wiping the original.
     pub fn after(bytes: Vec<u8>) -> Self {
         let mut buffer = Self::default();
         buffer.bytes = bytes;

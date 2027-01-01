@@ -18,7 +18,7 @@ let bytes = pakke::encode(&player)?;
 let player: Player = pakke::decode(&bytes)?;
 ```
 
-If either fails you get a `(PakError, String)`. Print the string to see which field failed, or `pakke::explain_bytes::<Player>(&bytes)` to see how far `decode` got.
+On error, print the string in `(PakError, String)` to see which field failed. Use `pakke::explain_bytes::<Player>(&bytes)` to see how far `decode` got.
 
 [All derive attributes](https://docs.rs/pakke/latest/pakke/derive.Pak.html#attributes)
 
@@ -46,6 +46,22 @@ struct Joined<'a> {
 ```
 
 Plain `&str` and `&[Player]` fields only work for sending. Decode into a struct with `String` and `Vec<Player>` in the same order (same struct name if you compare shapes).
+
+For a list of large `u64` player ids, send the slice as it is. When the same few ids repeat, pakke can [store each id once](format.md#repeated-values) and pack the indexes.
+
+## When you connect
+
+Exchange the protocol before sending the first message. Put `ToServer` first on both ends.
+
+```rust
+let ours = pakke::protocol::<(ToServer, ToClient)>();
+
+if ours != theirs {
+    return Err("different protocols");
+}
+```
+
+Compare the whole string. The first line is `pakke wire 0` through 0.0.x, so build both ends with the same pakke. The rest describes both message types and their limits.
 
 ## Send the same message again
 
@@ -80,7 +96,7 @@ for positions in updates {
 }
 ```
 
-If encoding fails, `encode_into` leaves your buffer as it was. While packing a list it can temporarily hold both copies in the buffer.
+If encoding fails, `encode_into` leaves your buffer as it was. When comparing sizes, `encode_into` can temporarily store the same list in the buffer twice, once as a table and once as rows.
 
 ## Types from other crates
 
@@ -122,6 +138,30 @@ struct Settings {
 
 Include all fields and variants and copy `#[non_exhaustive]` on enums (unknown variants fail on encode).
 
+## Round a float
+
+A single `f32` takes 4 bytes and an `f64` takes 8. Pakke can already [pack a column of tenths](format.md#floats) as integers without losing a bit.
+
+For a zoom setting we only care about hundredths. The `N` in `PakFixed<N>` is the number of steps per unit, so we use `PakFixed<100>`.
+
+```rust
+use pakke::{Pak, PakFixed};
+
+#[derive(Pak)]
+struct Window {
+    #[pak(as = PakFixed<100>)]
+    zoom: f32,
+    #[pak(as = [PakFixed<10>; 2])]
+    size: [f32; 2],
+}
+```
+
+`zoom` stays an `f32` in your code. For 1.256 we send 126 steps (2 bytes) and you get 1.26 back. Each coordinate in `size` rounds to the nearest tenth.
+
+Encoding fails for NaN, infinity and values larger than `2^50 / N` in magnitude. Halfway between steps we round to the even step.
+
+The scale is part of the shape. `assert_shape` catches a change from `PakFixed<100>` to `PakFixed<1000>`. Keep the old type for existing saves because `load` can't convert a plain float or a different scale to `PakFixed<100>`.
+
 ## Check a value
 
 `check` runs on encode and decode.
@@ -136,7 +176,7 @@ struct Range {
 impl Range {
     fn validate(&self) -> Result<(), &'static str> {
         if self.from > self.to {
-            return Err("it goes backwards");
+            return Err("range start exceeds range end");
         }
 
         Ok(())
@@ -148,38 +188,38 @@ If you already have a function taking `&Range` use its path (`#[pak(check = rule
 
 ## Implement Pak
 
-A volume from 0.0 to 1.0 in steps of 0.005 fits in a `u8` (2 bytes including the length pakke adds for a handwritten type).
+An angle fits in a `u8` if you're fine with steps of 1.4 degrees, and 360 wraps around to 0 by itself (2 bytes including the length pakke adds for a handwritten type).
 
 ```rust
 use pakke::{Encode, Pak, PakError, Reader, Writer};
 
-struct Volume(f32);
-impl Encode for Volume {
+struct Angle(f32);
+impl Encode for Angle {
     type Bytes = Vec<u8>;
 
     const VERSION: usize = 1;
 
     fn encode_data(&self, writer: &mut Writer) -> Result<(), PakError> {
-        let volume = (self.0 * 200.0) as u8;
-        writer.write(&volume)
+        let turn = (self.0 / 360.0 * 256.0).round() as i32 as u8;
+        writer.write(&turn)
     }
 }
-impl Pak for Volume {
+impl Pak for Angle {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError> {
-        let volume: u8 = reader.read()?;
-        Ok(Self(f32::from(volume) / 200.0))
+        let turn: u8 = reader.read()?;
+        Ok(Self(f32::from(turn) / 256.0 * 360.0))
     }
 }
 ```
 
 `assert_shape` only sees the full module path and `VERSION` for a handwritten type. Bump `VERSION` whenever you change the format (including the types inside yours).
 
-If you call `pakke::encode` inside `encode_data`, leave room in `max_len`. A `Vec` around your type can pack it worse than it packs alone.
+If you call `pakke::encode` inside `encode_data`, leave room in `max_len`. The same value can use more bytes inside a `Vec` than when you encode it on its own.
 
 `assert_bytes` catches changes to the bytes themselves.
 
 ```rust
-pakke::assert_bytes("volume.txt", &Volume(0.5));
+pakke::assert_bytes("angle.txt", &Angle(90.0));
 ```
 
 ## Rename a field
@@ -253,7 +293,7 @@ match pakke::load_file::<Save>("bingo.save") {
 
 ## Files you can make again
 
-If you can rebuild the index, `save_cache` saves just the version and hash (18 bytes) in place of the shape.
+If you can rebuild the index, `save_cache` stores the file format version and a hash (18 bytes) in place of the shape.
 
 ```rust
 use pakke::PakReason;
@@ -366,7 +406,7 @@ The type isn't in the bytes, so sign `("invite", &invite)` when one key signs di
 ## no_std
 
 ```toml
-pakke = { version = "0.0.4", default-features = false, features = ["macros"] }
+pakke = { version = "0.0.5", default-features = false, features = ["macros"] }
 ```
 
 You need `alloc`. Don't decode untrusted recursive data on a small chip, you can run out of stack before 128 levels. Encoding a recursive value with handwritten types can use far more memory than the value itself.

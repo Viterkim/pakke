@@ -48,7 +48,7 @@ impl Part {
             Self::Key => "key(..)",
             Self::Value => "value(..)",
             Self::Index(index) if index < INDEXES.len() => INDEXES[index],
-            Self::Index(_) => "a number that high",
+            Self::Index(_) => "tuple index this high",
         }
     }
 
@@ -115,17 +115,17 @@ impl Limits {
 
     #[track_caller]
     pub const fn check<T: Encode>(&self, path: &[Part]) {
-        const NO_LENGTH: &str = "nothing here has a length for `max_len`. It works on text, lists, sets and maps, also in an `Option`, `Result`, `Box`, `Rc` or `Arc`. For what's in a list, map, array or tuple put it in `item(..)`, `key(..)`, `value(..)` or the number of the field, like `1(max_len = 32)`";
+        const NO_LENGTH: &str = "`max_len` only applies to text, lists, sets and maps, including inside `Option`, `Result`, `Box`, `Rc` or `Arc`. To limit a list or array item, map key or value, or tuple field, use `item(..)`, `key(..)`, `value(..)` or the field index, e.g. `1(max_len = 32)`";
 
         match T::PLACE.find(self, path) {
             Found::Fine => (),
             Found::Own => fail(&[
-                "your own type has the limits on its own fields, so this `max_len` has to go in there",
+                "put `max_len` on the field you want to limit inside your type",
             ]),
             Found::Covered(part) => fail(&[
                 "`",
                 part.name(),
-                "` already has a limit for what's in there, so this `max_len` wouldn't do anything",
+                "` already defines a limit that overrides this `max_len`",
             ]),
             Found::NoLength => fail(&[NO_LENGTH]),
             Found::NoPart(place) => place.no_such_part(path[path.len() - 1]),
@@ -250,9 +250,9 @@ impl Place {
     #[track_caller]
     const fn no_such_part(&self, wanted: Part) -> ! {
         let mut text = [""; 32];
-        text[0] = "there's no `";
+        text[0] = "this type has no `";
         text[1] = wanted.name();
-        text[2] = "` in here to put a limit on";
+        text[2] = "` to limit";
         let mut length = 3;
         let mut index = 0;
         while index < self.parts.len() && length + 3 <= text.len() {
@@ -300,7 +300,7 @@ impl Default for Place {
 pub trait Limited: Sized {
     fn limits(&mut self) -> &mut Option<&'static Limits>;
 
-    // Clear on drop. A handwritten impl can catch a panic and go on reading the next field.
+    // Clear the limit on drop because a handwritten decoder can catch a panic and read the next field.
     #[cfg_attr(fast, inline(always))]
     fn limit<R>(&mut self, limits: &'static Limits, run: impl FnOnce(&mut Self) -> R) -> R {
         struct Clear<'s, S: Limited>(&'s mut S);
@@ -316,7 +316,7 @@ pub trait Limited: Sized {
 }
 
 /// `part!(Self, T, Part::Some, sink, sink.variant(..))`
-/// Don't use `?` or `return` inside, that skips restoring the outer limits.
+/// Don't use `?` or `return` inside the macro. Both skip restoring the outer limits.
 /// A closure here can double the time for a list of enums when rustc doesn't inline it.
 macro_rules! part {
     ($whole:ty, $inside:ty, $part:expr, $flow:ident, $run:expr) => {{

@@ -7,7 +7,7 @@ use alloc::{borrow::Cow, vec::Vec};
 use arrayvec::ArrayVec;
 use core::slice;
 
-// The default constants can give &T and T different bytes.
+// Forward the constants so `&T` and `T` encode to the same bytes.
 impl<T: Encode> Encode for &T {
     type Bytes = T::Bytes;
 

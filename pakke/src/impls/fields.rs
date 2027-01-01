@@ -106,7 +106,7 @@ fields!("std::Duration", Duration, |duration| {
 fields!("std::SystemTime", SystemTime, |time| {
     before: bool = &(*time < UNIX_EPOCH),
     offset: Duration = &time.duration_since(UNIX_EPOCH).unwrap_or_else(|error| error.duration()),
-} unsignable "Windows rounds a SystemTime so not everybody gets the same bytes to sign, use the Duration since UNIX_EPOCH" => {
+} unsignable "Windows rounds SystemTime, so the bytes to sign can differ across platforms. Sign the Duration since UNIX_EPOCH" => {
     let time = if before {
         UNIX_EPOCH.checked_sub(offset)
     } else {

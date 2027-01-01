@@ -11,7 +11,7 @@ impl Member {
         self.send_as.as_deref().unwrap_or(&self.ty)
     }
 
-    // With `as`, sent_bytes checks the new type is already secret.
+    // With `as`, sent_bytes checks that the target type is already secret.
     pub fn secret(&self) -> bool {
         self.marked && self.send_as.is_none()
     }
@@ -75,7 +75,7 @@ impl Shape {
         {
             return Err(syn::Error::new_spanned(
                 place,
-                "nobody can tell if a file is from before that or from today, so give the fields names first",
+                "tuple indices can't distinguish old and new field positions. Give the fields names before using pak(was) with an old index",
             ));
         }
 

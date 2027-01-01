@@ -37,12 +37,12 @@ impl Planner<'_> {
             && tags.iter().all(Option::is_none)
         {
             let mut reason = format!(
-                "has none of the variants that are saved. If yours only have other names, put a `#[pak(was = \"{}\")]` on the one for {}, and the same for the others",
+                "has no variants in common with the saved enum. If you renamed {}, put `#[pak(was = \"{}\")]` on the new variant. Repeat for each variant you renamed",
                 first.name, first.name
             );
             if !pair.in_key {
                 reason +=
-                    ". For the enum's default in their place put `#[pak(default)]` on the enum";
+                    ". To use the default for removed variants mark the enum `#[pak(default)]`";
             }
             let problem = self.problem_at(
                 pair.place.link,
@@ -83,20 +83,20 @@ impl Planner<'_> {
                     let mut hint = String::new();
                     if has_new_variants {
                         hint += &format!(
-                            ". If yours has another name, put `#[pak(was = \"{}\")]` on it",
+                            ". For a rename, put `#[pak(was = \"{}\")]` on the new variant",
                             variant.name
                         );
                     }
                     hint += match (pair.in_key, self.owners[pair.place.owner].fix) {
                         (false, _) => {
-                            ". For the enum's default in its place put `#[pak(default)]` on the enum"
+                            ". To use your default for this variant, mark the enum `#[pak(default)]`"
                         }
                         (true, Fix::Whole) => "",
                         (true, _) => {
-                            ". To throw all of it away put `#[pak(reset)]` on the field with the whole map or set"
+                            ". To discard the saved collection, put `#[pak(reset)]` on the outer map or set field"
                         }
                     };
-                    let reason = format!("isn't in your type and there's one in here{hint}");
+                    let reason = format!("appears in saved data but not in your enum{hint}");
                     let problem = self.problem_at(pair.place.link, &path, reason, Fix::NoHint)?;
                     self.plan.problems[problem].when = When::Variant;
                     #[cfg(feature = "std")]
@@ -219,15 +219,15 @@ impl Planner<'_> {
                     fields.new.push((index, change));
                     continue;
                 }
-                Some(Err(reason)) => format!("and its default can't be sent, {reason}"),
+                Some(Err(reason)) => format!("and pakke refused the default, {reason}"),
                 None if !removed.is_empty() => {
                     let hint = rename.get_or_insert_with(|| rename_hint(&removed));
-                    format!("and {hint}. If it isn't, give it a `#[pak(default)]`")
+                    format!("and {hint}. For a new field, apply `#[pak(default)]`")
                 }
                 None if part.is_positional() => {
-                    "and new ones go at the end here, with a `#[pak(default)]`".to_owned()
+                    "so append the new field with `#[pak(default)]` at the end".to_owned()
                 }
-                None => "so give it a `#[pak(default)]`".to_owned(),
+                None => "so add `#[pak(default)]` to it".to_owned(),
             };
 
             let link = self.link(
@@ -235,7 +235,7 @@ impl Planner<'_> {
                 hook.and_then(|hook| hook.name(tag, index)),
                 tag,
             );
-            let reason = format!("isn't in what's saved, {hint_text}");
+            let reason = format!("isn't in the old file, {hint_text}");
             fields
                 .missing
                 .push(self.unrecoverable(link, &path, reason)?);
@@ -267,7 +267,7 @@ impl Planner<'_> {
             DefaultCheck::Refused(reason) => return Err(reason),
             DefaultCheck::Panicked => {
                 let refused = format!(
-                    "The default of {path} panics in this test, so nobody knows if it can be sent"
+                    "The default for {path} panicked during the test, so pakke couldn't check whether it encodes"
                 );
                 self.plan.default_errors.push(refused);
             }
@@ -277,7 +277,7 @@ impl Planner<'_> {
 
     fn usable_default(&mut self, hook: &Hook, place: (usize, usize), path: &str) -> bool {
         if let Err(reason) = self.try_default(hook, place, path) {
-            let refused = format!("The default of {path} can't be sent, {reason}");
+            let refused = format!("Pakke couldn't encode the default for {path}, {reason}");
             self.plan.default_errors.push(refused);
             return false;
         }
@@ -299,7 +299,7 @@ fn rename_hint(removed: &[(&Part<'_>, usize)]) -> String {
     let first = removed[0].0.name;
     if removed.len() == 1 {
         return format!(
-            "{first} is only in what's saved. If that's the same one with another name, put `#[pak(was = \"{first}\")]` on it"
+            "{first} is missing from your type. If you renamed the field, mark the new field with `#[pak(was = \"{first}\")]`"
         );
     }
 
@@ -311,6 +311,6 @@ fn rename_hint(removed: &[(&Part<'_>, usize)]) -> String {
         false => format!("{} fields", removed.len()),
     };
     format!(
-        "{names} are only in what's saved. If it's one of those, say which with `#[pak(was = \"{first}\")]`"
+        "{names} only appear in the saved data. Specify the old field name with `#[pak(was = \"{first}\")]`"
     )
 }

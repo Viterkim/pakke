@@ -34,6 +34,13 @@ impl Show<'_> {
         }
     }
 
+    pub fn step(self, bits: u64) -> String {
+        match self {
+            Self::Number(ty) if ty.starts_with("PakFixed<") => number(ty, bits),
+            _ => (bits as i64).to_string(),
+        }
+    }
+
     pub fn base(self, bits: u64) -> String {
         match self {
             Self::Number("f32" | "f64") | Self::Word(_) => format!("{bits:#x}"),
@@ -44,6 +51,9 @@ impl Show<'_> {
 }
 
 pub fn number(ty: &str, bits: u64) -> String {
+    if let Some(per) = steps_per_whole(ty) {
+        return (bits as i64 as f64 / per).to_string();
+    }
     match plain_type(ty) {
         "i8" => (bits as i8).to_string(),
         "i16" => (bits as i16).to_string(),
@@ -63,6 +73,7 @@ pub fn number(ty: &str, bits: u64) -> String {
 pub fn read(ty: &str, reader: &mut Reader<'_>) -> Result<String, PakError> {
     let ty = plain_type(ty);
     let bits = match ty {
+        _ if steps_per_whole(ty).is_some() => reader.signed()? as u64,
         "u8" | "i8" | "bool" => reader.byte()?.into(),
         "f32" => u32::from_le_bytes(reader.array()?).into(),
         "f64" => u64::from_le_bytes(reader.array()?),
@@ -84,6 +95,11 @@ pub fn read(ty: &str, reader: &mut Reader<'_>) -> Result<String, PakError> {
         _ => reader.unsigned()?,
     };
     Ok(number(ty, bits))
+}
+
+fn steps_per_whole(ty: &str) -> Option<f64> {
+    let per = ty.strip_prefix("PakFixed<")?.strip_suffix('>')?;
+    per.parse().ok()
 }
 
 fn plain_type(ty: &str) -> &str {

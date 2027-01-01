@@ -82,10 +82,10 @@ impl SentBytes for crate::PakSecretBytes {
 }
 
 #[diagnostic::on_unimplemented(
-    message = "a `{B}` isn't the buffer for this message",
-    label = "`encode` gives this one a `{Self}`",
-    note = "a message with a secret goes in a `PakSecretBytes`, all others in a `Vec<u8>`",
-    note = "in a generic function say which one you want, `T: Encode<Bytes = Vec<u8>>`"
+    message = "cannot encode this message into `{B}`",
+    label = "`encode` returns `{Self}` for this message",
+    note = "use `PakSecretBytes` for messages with secrets and `Vec<u8>` for other messages",
+    note = "in a generic function, specify the buffer type with a bound like `T: Encode<Bytes = Vec<u8>>`"
 )]
 pub trait FitsIn<B> {}
 impl<B: SentBytes> FitsIn<B> for B {}
@@ -96,9 +96,9 @@ pub type PlainBytes = Vec<u8>;
 
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
-    message = "there's a secret in `{T}`, so this field needs a mark",
+    message = "`{T}` contains a secret",
     label = "put `#[pak(secret)]` above this field",
-    note = "then `encode` gives you a `PakSecretBytes` for the type it's in too, and that one wipes itself"
+    note = "`encode` will then return `PakSecretBytes` for the enclosing type. The buffer is wiped on drop"
 )]
 pub trait Unmarked<T: ?Sized> {}
 impl<T: ?Sized> Unmarked<T> for Vec<u8> {}
@@ -112,6 +112,6 @@ pub const fn check_unmarked<T, B: Unmarked<T>>() {}
 pub const fn check_sent_as(secret: bool) {
     assert!(
         secret,
-        "this field is a secret and its `as` sends it in the open, send it as something that's a secret itself like `Zeroizing<String>`"
+        "`as` converts this secret field to a plain value. Choose a secret type such as `Zeroizing<String>`"
     );
 }

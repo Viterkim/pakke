@@ -530,7 +530,7 @@ impl<'p> Planner<'p> {
 
         if holder.in_key {
             let reason = format!(
-                "is in a key, and a map or a set in there has to keep everything. {without} isn't in your type, so put it there"
+                "is part of a key. Nested maps and sets must retain all their fields. Restore {without} in the current key type"
             );
             let problem = self.unrecoverable(holder.place.link, &holder.path, reason)?;
             let step = self.plan.steps.len();

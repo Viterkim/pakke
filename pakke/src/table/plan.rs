@@ -1,5 +1,6 @@
 use super::{
-    APART, BASE, BLOCK, FIVE, Kind, Lane, Mode, PATCH, STEP, THREE, VARINTS, What,
+    APART, BASE, BLOCK, FIVE, Kind, Lane, Mode, PATCH, REPEATS, SCALED, STEP, THREE, VARINTS, What,
+    inside::Inside,
     pack::{round, write_raw},
     varints,
 };
@@ -47,12 +48,12 @@ impl<'a, L: Lane> Blocks<'a, L> {
 }
 
 #[derive(Clone, Copy)]
-struct Plan<L> {
-    mode: Mode,
-    width: u32,
-    base: L,
-    step: L,
-    size: usize,
+pub struct Plan<L> {
+    pub mode: Mode,
+    pub width: u32,
+    pub base: L,
+    pub step: L,
+    pub size: usize,
 }
 impl<L: Lane> Plan<L> {
     fn shortest(&self, count: usize, kind: Kind) -> usize {
@@ -73,7 +74,11 @@ impl<L: Lane> Plan<L> {
                     base + rows * (step + range).max(0),
                 )
             }
-            Mode::Digits { .. } | Mode::Patched { .. } | Mode::Varints => return 1,
+            Mode::Digits { .. }
+            | Mode::Patched { .. }
+            | Mode::Varints
+            | Mode::Scaled { .. }
+            | Mode::Repeats => return 1,
         };
         if low < 0 || high > largest {
             return 1;
@@ -81,7 +86,7 @@ impl<L: Lane> Plan<L> {
         length_of(varint_value(L::narrow(low as u64), kind.signed))
     }
 
-    fn smaller(self, other: Self) -> Self {
+    pub fn smaller(self, other: Self) -> Self {
         if other.size < self.size { other } else { self }
     }
 
@@ -97,6 +102,8 @@ impl<L: Lane> Plan<L> {
             }
             Mode::Patched { extra: _ } => PATCH + width,
             Mode::Varints => VARINTS,
+            Mode::Scaled { divisor: _ } => SCALED,
+            Mode::Repeats => REPEATS,
         }
     }
 }
@@ -212,12 +219,17 @@ fn block_steps<L: Lane>(block: &[L; BLOCK], before: L) -> [L; BLOCK] {
     steps
 }
 
-struct Planner<'b, 'a, L> {
+pub struct Planner<'b, 'a, L> {
     blocks: &'b Blocks<'a, L>,
     kind: Kind,
     sign: L,
 }
-impl<L: Lane> Planner<'_, '_, L> {
+impl<'b, 'a, L: Lane> Planner<'b, 'a, L> {
+    pub fn new(blocks: &'b Blocks<'a, L>, kind: Kind) -> Self {
+        let sign = if kind.signed { top() } else { L::ZERO };
+        Self { blocks, kind, sign }
+    }
+
     #[cfg_attr(fast, inline(always))]
     fn plan(&self, mode: Mode, width: u32, base: L, step: L) -> Plan<L> {
         let with_base = 1 + length_of(varint_value(base, self.kind.signed));
@@ -226,7 +238,7 @@ impl<L: Lane> Planner<'_, '_, L> {
             Mode::Bits | Mode::Digits { .. } => with_base,
             Mode::Steps => with_base + length_of(varint_value(step, true)),
             Mode::Patched { .. } => with_base + 1,
-            Mode::Varints => 1,
+            Mode::Varints | Mode::Scaled { .. } | Mode::Repeats => 1,
         };
         let data = mode
             .bytes(width, self.blocks.count)
@@ -241,12 +253,12 @@ impl<L: Lane> Planner<'_, '_, L> {
         }
     }
 
-    fn raw(&self) -> Plan<L> {
+    pub fn raw(&self) -> Plan<L> {
         let whole = 64 - self.kind.span.leading_zeros();
         self.plan(Mode::Bits, round(whole), L::ZERO, L::ZERO)
     }
 
-    fn packed(&self, raw: Plan<L>) -> Plan<L> {
+    pub fn packed(&self, raw: Plan<L>) -> Plan<L> {
         let Some(first) = self.blocks.full().next() else {
             return self.partial_block(raw);
         };
@@ -484,35 +496,40 @@ impl<L: Lane> Planner<'_, '_, L> {
         let extra = 64 - ((high_bits.wide() >> width) - 1).leading_zeros();
         let fits = extra + usize::BITS - count.leading_zeros() <= 64;
         let extra = if fits { extra as u8 } else { APART };
-        let size = self.patches_size(width, base, extra);
+        let size = patches_length(self.blocks, width, base, extra);
         let mut plan = self.plan(Mode::Patched { extra }, width, base, L::ZERO);
         plan.size += size + length_of(size as u64);
         Some(plan)
     }
+}
 
-    // Exactly what `write_patches` writes, without the size in front.
-    #[inline(never)]
-    fn patches_size(&self, width: u32, base: L, extra: u8) -> usize {
-        let (mut size, mut row, mut next) = (0, 0, 0);
-        for block in self.blocks.all() {
-            for (index, &value) in block.iter().enumerate() {
-                let patch = patch_bits(value, base, width);
-                if patch == L::ZERO {
-                    continue;
+// Exactly what `write_patches` writes, without the size in front.
+#[inline(never)]
+pub fn patches_length<L: Lane>(blocks: &Blocks<'_, L>, width: u32, base: L, extra: u8) -> usize {
+    let (mut size, mut row, mut next) = (0, 0, 0);
+    for block in blocks.all() {
+        for group in block.chunks(8) {
+            let patches = |&value: &L| patch_bits(value, base, width) != L::ZERO;
+            if group.iter().any(patches) {
+                for (index, &value) in group.iter().enumerate() {
+                    let patch = patch_bits(value, base, width);
+                    if patch == L::ZERO {
+                        continue;
+                    }
+
+                    let skipped = (row + index - next) as u64;
+                    let more = (patch.wide() >> width) - 1;
+                    size += match extra {
+                        APART => length_of(skipped) + length_of(more),
+                        extra => length_of(skipped << extra | more),
+                    };
+                    next = row + index + 1;
                 }
-
-                let skipped = (row + index - next) as u64;
-                let more = (patch.wide() >> width) - 1;
-                size += match extra {
-                    APART => length_of(skipped) + length_of(more),
-                    extra => length_of(skipped << extra | more),
-                };
-                next = row + index + 1;
             }
-            row += block.len();
+            row += group.len();
         }
-        size
     }
+    size
 }
 
 #[cfg_attr(fast, inline(always))]
@@ -528,17 +545,24 @@ struct Choice<L> {
     plan: Plan<L>,
     raw: Plan<L>,
     rows: Option<usize>,
+    inside: Option<Inside<L>>,
 }
 impl<L: Lane> Choice<L> {
     fn uncounted(blocks: &Blocks<'_, L>, kind: Kind) -> Self {
-        let sign = if kind.signed { top() } else { L::ZERO };
-        let planner = Planner { blocks, kind, sign };
+        let planner = Planner::new(blocks, kind);
         let raw = planner.raw();
-        Self {
+        let mut choice = Self {
             plan: planner.packed(raw).smaller(raw),
             raw,
             rows: kind.rows_size(blocks.count),
+            inside: None,
+        };
+
+        if let Some((inside, mode, size)) = Inside::of(blocks, kind, choice.plan.size) {
+            choice.plan = Plan { mode, size, ..raw };
+            choice.inside = Some(inside);
         }
+        choice
     }
 
     fn of(blocks: &Blocks<'_, L>, kind: Kind) -> Self {
@@ -592,6 +616,9 @@ impl<L: Lane> Choice<L> {
             varint(bytes, rows as u64);
             varints::write(blocks, kind.signed, usize::MAX, bytes);
             return;
+        }
+        if let (Mode::Scaled { .. } | Mode::Repeats, Some(inside)) = (plan.mode, &self.inside) {
+            return inside.write(plan.header(), bytes);
         }
         write_planned(blocks, kind, plan, bytes);
     }
@@ -723,7 +750,12 @@ pub fn write_list<L: Lane>(
     Ok(true)
 }
 
-fn write_planned<L: Lane>(blocks: &Blocks<'_, L>, kind: Kind, plan: &Plan<L>, bytes: &mut Buffer) {
+pub fn write_planned<L: Lane>(
+    blocks: &Blocks<'_, L>,
+    kind: Kind,
+    plan: &Plan<L>,
+    bytes: &mut Buffer,
+) {
     let raw = plan.mode == Mode::Bits && plan.width == L::BITS;
     if raw && blocks.stride == BLOCK && cfg!(target_endian = "little") {
         bytes.push(plan.header());
@@ -755,7 +787,7 @@ fn write_planned<L: Lane>(blocks: &Blocks<'_, L>, kind: Kind, plan: &Plan<L>, by
             varint(bytes, base);
             bytes.push(extra);
         }
-        Mode::Varints => {}
+        Mode::Varints | Mode::Scaled { .. } | Mode::Repeats => {}
     }
 
     if let Mode::Bits | Mode::Steps = plan.mode {
@@ -783,12 +815,12 @@ fn write_planned<L: Lane>(blocks: &Blocks<'_, L>, kind: Kind, plan: &Plan<L>, by
         Mode::Digits { .. } if L::BITS > 8 => {}
         Mode::Digits { radix: 3, each: _ } => write_digits::<L, 5>(blocks, plan.base, 3, out),
         Mode::Digits { radix, each: _ } => write_digits::<L, 3>(blocks, plan.base, radix, out),
-        Mode::Varints => {}
+        Mode::Varints | Mode::Scaled { .. } | Mode::Repeats => {}
     }
     bytes.truncate(start + size);
 
     if let Mode::Patched { extra } = plan.mode {
-        write_patches(blocks, plan, extra, bytes);
+        write_patches(blocks, plan.width, plan.base, extra, bytes);
     }
 }
 
@@ -904,8 +936,13 @@ fn write_digits<L: Lane, const EACH: usize>(
     }
 }
 
-fn write_patches<L: Lane>(blocks: &Blocks<'_, L>, plan: &Plan<L>, extra: u8, bytes: &mut Buffer) {
-    let Plan { width, base, .. } = *plan;
+pub fn write_patches<L: Lane>(
+    blocks: &Blocks<'_, L>,
+    width: u32,
+    base: L,
+    extra: u8,
+    bytes: &mut Buffer,
+) {
     let length = bytes.len();
     bytes.push(0);
 

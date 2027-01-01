@@ -287,8 +287,8 @@ impl Table {
         }
     }
 
-    /// Return `false` to keep a large buffer out of the cache. Skip empty tables or a single large
-    /// value can leave thousands to clear on every pass.
+    /// Returns `false` for buffers too large to cache. Skip empty tables because a single large value
+    /// can allocate thousands of tables that we'd otherwise clear on every pass.
     #[inline(never)]
     pub fn clear(&mut self) -> bool {
         seen(1);

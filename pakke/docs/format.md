@@ -3,14 +3,19 @@
 You can see where each byte comes from with `pakke::explain`.
 
 ```rust
+use pakke::Pak;
+
 #[derive(Pak)]
 struct Point {
     x: u16,
     y: i16,
 }
 
-let point = Point { x: 300, y: -3 };
-println!("{}", pakke::explain(&point)?);
+fn main() -> Result<(), (pakke::PakError, String)> {
+    let point = Point { x: 300, y: -3 };
+    println!("{}", pakke::explain(&point)?);
+    Ok(())
+}
 ```
 
 ```text
@@ -35,6 +40,8 @@ An enum starts with the variant number (counting from 0) and then its fields. So
 ```
 
 We put a length in front of secrets and handwritten types to check that you read all the bytes.
+
+`encode` leaves the version and shape out of the message. Compare `pakke::protocol::<Point>()` when you connect. It starts with `pakke wire 0` (the number is `pakke::WIRE_VERSION`) followed by the shape on the next lines.
 
 ## Lists
 
@@ -61,6 +68,36 @@ Here's a whole `Vec` of 32 points in 6 bytes.
 Each field has its own column. `82` means start and step (+1 zigzags to `02`), `41` is a base. Both use 0 bits per item here.
 
 Numbers needing extra bits can go after the column as exceptions. `81` means a byte length followed by plain varints.
+
+### Floats
+
+For 32 `f64` values from 0.0 to 3.1 in tenths, we can pack the integers 0 through 31 and divide by 10 on decode.
+
+```text
+41             32 floats in a table
+c2 0a          Scaled column, divisor 10
+82 00 02       Start at 0 and step by 1
+00             0 bytes of corrections
+```
+
+Division won't always give us the original bits. For example, `0.1_f64 + 0.2` differs from `3.0 / 10.0`. We store the XOR of the two bit patterns for each value that needs correcting. This keeps every bit of an `f32` or `f64`, including the sign of zero and NaN payloads.
+
+`#[pak(as = PakFixed<N>)]` rounds to the nearest `1 / N`. We send the step count as a signed `i64` and keep `N` in the shape. There's no correction.
+
+### Repeated values
+
+For `[1u64 << 62, 5].repeat(16)` we only need one bit per row to say which of the two values to use.
+
+```text
+41                         32 values in a table
+80 02                      2 distinct values
+40                         64 bits each
+00 00 00 00 00 00 00 40    1 << 62
+05 00 00 00 00 00 00 00    5
+01 aa aa aa aa             1 bit per index, alternating 0 and 1
+```
+
+Pakke can do this for numeric columns at least 32 bits wide with up to 256 distinct values. It packs the values and the indexes as two columns and uses them only if they save space.
 
 [The packing](../src/table/plan.rs)
 

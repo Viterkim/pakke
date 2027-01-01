@@ -102,11 +102,11 @@ fn mismatch(file: &Path, saved: &str, current: &str, kind: Snapshot) -> String {
 
     if let Snapshot::Shape(compare) = kind {
         report.push_str(&compare(saved));
-        report.push_str("Check that old programs can still read these. ");
+        report.push_str("Check that older programs can read the new messages. ");
     }
     let _ = write!(
         report,
-        "If you meant it, delete {name} and run the test again."
+        "To accept the change, delete {name} and run the test again."
     );
     report
 }

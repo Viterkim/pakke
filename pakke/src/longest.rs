@@ -8,8 +8,8 @@ use super::{
 use alloc::string::String;
 
 /// Estimates how many bytes [`encode`](crate::encode()) needs with every number at its longest.
-/// It uses the current variants and list lengths, so put the next row in the list before asking if it fits.
-/// `IpAddr` and `SocketAddr` leave room for IPv6 even with an IPv4 address.
+/// Add the next row before checking whether the list fits. Pakke uses the current variants and list lengths.
+/// Pakke counts `IpAddr` and `SocketAddr` as IPv6 even for IPv4 addresses.
 ///
 /// Strings count as their `max_len` in bytes. Without a limit we use the current length, so
 /// `85` sent `as = String` only counts as two digits. For `as = Vec<..>` we count the items after
@@ -17,8 +17,8 @@ use alloc::string::String;
 ///
 /// The estimate can exceed the message's `max_len`. [`encode`](crate::encode()) checks the actual size.
 ///
-/// Above 8 MiB of memory, padding can put you a few bytes over the estimate. Without `std`,
-/// lists of handwritten types can run longer (19% for an enum containing lists of itself).
+/// Above 8 MiB of memory use, padding can add a few bytes beyond the estimate. Without `std`,
+/// lists of handwritten types can exceed the estimate by more (19% for an enum containing lists of itself).
 #[track_caller]
 pub fn longest_len<T: Message + ?Sized>(value: &T) -> Result<usize, (PakError, String)> {
     measured::<T>("longest_len", |writer| {

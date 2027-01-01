@@ -2,7 +2,7 @@
 #[cfg(feature = "arrayvec")]
 use arrayvec::{ArrayString, ArrayVec};
 use er::*;
-use pakke::{self as data, Encode, Pak, PakBytes, PakChangeKind};
+use pakke::{self as data, Encode, Pak, PakBytes, PakChangeKind, PakFixed};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::{NonZeroU8, NonZeroU32, TryFromIntError};
 use std::rc::Rc;
@@ -814,7 +814,7 @@ fn checked_range() -> ErTest {
     impl Range {
         fn validate(&self) -> Result<(), &'static str> {
             if self.from > self.to {
-                return Err("it goes backwards");
+                return Err("range start exceeds range end");
             }
             Ok(())
         }
@@ -845,9 +845,12 @@ fn checked_range() -> ErTest {
         from: 2,
         name: String::new(),
     };
-    assert_reason(data::encode(&wrong), "it goes backwards");
+    assert_reason(data::encode(&wrong), "range start exceeds range end");
     let bytes = data::encode(&(1u8, 2u8, String::new())).er_test()?;
-    assert_reason(data::decode::<Range>(&bytes), "it goes backwards");
+    assert_reason(
+        data::decode::<Range>(&bytes),
+        "range start exceeds range end",
+    );
 
     for (to, count) in [(2, 1), (1, 0)] {
         let range = old::Range {
@@ -883,13 +886,13 @@ fn checked_enum() {
     impl Volume {
         fn validate(&self) -> Result<(), &'static str> {
             match self {
-                Self::On(101..) => Err("over 100"),
+                Self::On(101..) => Err("volume exceeds 100"),
                 Self::On(_) | Self::Off => Ok(()),
             }
         }
     }
 
-    assert_reason(data::encode(&Volume::On(101)), "over 100");
+    assert_reason(data::encode(&Volume::On(101)), "volume exceeds 100");
 }
 
 #[test]
@@ -906,7 +909,7 @@ fn checked_field() -> ErTest {
         pub fn check(team: &u8) -> Result<(), &'static str> {
             match team % 2 {
                 0 => Ok(()),
-                _ => Err("half a team"),
+                _ => Err("team must be even"),
             }
         }
     }
@@ -914,13 +917,13 @@ fn checked_field() -> ErTest {
     let old = data::old_shape::<Player>("rows", &data::shape::<Player>()).er_test()?;
     let (player, _) = old.decode(&[0, 3]).er_test()?;
     assert_eq!((player.level, player.team), (NonZeroU32::MIN, 0));
-    assert_reason(data::decode::<Player>(&[1, 3]), "half a team");
+    assert_reason(data::decode::<Player>(&[1, 3]), "team must be even");
 
     let player = Player {
         level: NonZeroU32::MIN,
         team: 3,
     };
-    assert_reason(data::encode(&player), "half a team");
+    assert_reason(data::encode(&player), "team must be even");
 
     Ok(())
 }
@@ -950,7 +953,10 @@ fn removed_variant() -> ErTest {
     let bytes = data::encode(&vec![old::Theme::Dark, old::Theme::Neon]).er_test()?;
     let (themes, changes) = list.decode(&bytes).er_test()?;
     assert_eq!(themes, [Theme::Dark, Theme::Light]);
-    assert_eq!(changes[0].to_string(), "rows::Neon is only in what's saved");
+    assert_eq!(
+        changes[0].to_string(),
+        "rows::Neon is missing from the current type"
+    );
 
     #[derive(Pak)]
     enum Dark {
@@ -1020,7 +1026,7 @@ fn converted_elements() -> ErTest {
 
         fn try_from(side: u8) -> Result<Self, Self::Error> {
             match side {
-                0 => Err("no side is 0"),
+                0 => Err("side must be nonzero"),
                 side => Ok(Self(side)),
             }
         }
@@ -1062,7 +1068,7 @@ fn converted_elements() -> ErTest {
         volume: u8,
     }
 
-    assert_reason(data::decode::<Side>(&[0]), "no side is 0");
+    assert_reason(data::decode::<Side>(&[0]), "side must be nonzero");
     let lists = Lists {
         one: Side(1),
         sides: (0..5000).map(|side| Side(side as u8 | 1)).collect(),
@@ -1314,6 +1320,30 @@ fn roundtrip<T: Pak + PartialEq + std::fmt::Debug>(value: T) {
     let bytes = data::encode(&value).unwrap();
 
     assert_eq!(data::decode::<T>(&bytes).unwrap(), value);
+}
+
+#[test]
+fn fixed_point() -> ErTest {
+    #[derive(Pak, Debug, PartialEq)]
+    struct Window {
+        #[pak(as = PakFixed<100>)]
+        zoom: f32,
+        #[pak(as = Option<[PakFixed<10>; 2]>)]
+        at: Option<[f64; 2]>,
+    }
+
+    let window = |zoom, at| Window { zoom, at };
+    let bytes = data::encode(&window(1.256, Some([-3.51, 0.0]))).er_test()?;
+    let read: Window = data::decode(&bytes).er_test()?;
+    assert_eq!(read, window(1.26, Some([-3.5, 0.0])));
+
+    let file = data::save(&read).er_test()?;
+    assert_eq!(data::load::<Window>(&file).er_test()?.0, read);
+
+    for zoom in [f32::NAN, f32::INFINITY, f32::MAX] {
+        assert_reason(data::encode(&window(zoom, None)), "PakFixed");
+    }
+    Ok(())
 }
 
 #[test]
@@ -1865,7 +1895,7 @@ fn nested_depth() {
 }
 
 #[test]
-#[cfg_attr(target_family = "wasm", ignore = "it starts a thread")]
+#[cfg_attr(target_family = "wasm", ignore = "this test spawns a thread")]
 fn big_boxes() {
     #[derive(Pak)]
     #[allow(dead_code, clippy::large_enum_variant)]
@@ -2007,7 +2037,10 @@ fn peer() {
 }
 
 #[test]
-#[cfg_attr(target_family = "wasm", ignore = "its time starts in 1970")]
+#[cfg_attr(
+    target_family = "wasm",
+    ignore = "wasm SystemTime cannot represent dates before 1970"
+)]
 fn snapshot() {
     #[cfg(feature = "jiff")]
     use jiff::{
@@ -2246,7 +2279,10 @@ fn secret_struct_error() {
 }
 
 #[cfg(feature = "zeroize")]
-#[cfg_attr(target_family = "wasm", ignore = "it has no files")]
+#[cfg_attr(
+    target_family = "wasm",
+    ignore = "the wasm test runner has no filesystem"
+)]
 #[test]
 fn redact_failed_decode() {
     #[derive(zeroize::Zeroize)]
@@ -2260,7 +2296,7 @@ fn redact_failed_decode() {
     }
     impl Pak for Key {
         fn decode_data(_: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
-            Err(data::PakError::new("no key fits"))
+            Err(data::PakError::new("key decoding failed"))
         }
     }
 
@@ -2306,7 +2342,7 @@ fn wipe_partial_array() {
     impl Pak for Key {
         fn decode_data(reader: &mut data::Reader<'_>) -> Result<Self, data::PakError> {
             match reader.read()? {
-                0 => Err(data::PakError::new("no key fits")),
+                0 => Err(data::PakError::new("invalid key value 0")),
                 key => Ok(Self(key)),
             }
         }
@@ -2864,8 +2900,8 @@ fn protocol() {
     struct Down(u8);
 
     let text = data::protocol::<Up>();
-    let version = concat!("pakke ", env!("CARGO_PKG_VERSION"), "\n");
-    assert_eq!(text, version.to_owned() + &data::shape::<Up>());
+    let version = format!("pakke wire {}\n", data::WIRE_VERSION);
+    assert_eq!(text, version + &data::shape::<Up>());
     assert_ne!(text, data::protocol::<Down>());
 }
 
@@ -2993,7 +3029,10 @@ fn message_too_long() -> ErTest {
         let mut bytes = vec![7];
         let result = data::encode_into(&mut bytes, &down);
         let Err((error, _)) = result else {
-            panic!("it's {} bytes", bytes.len());
+            panic!(
+                "encode_into accepted an oversized message, buffer length is {}",
+                bytes.len()
+            );
         };
         assert_eq!(bytes, [7]);
         assert_eq!(error.path, []);
@@ -3222,7 +3261,7 @@ fn handwritten_secret() {
     assert!(!text.contains("hunter2"), "{text}");
 }
 
-// These only have to compile.
+// Compile tests for the generated bounds.
 #[derive(Pak)]
 struct Private<T>(T);
 

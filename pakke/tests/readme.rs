@@ -14,7 +14,7 @@ fn readme() {
         let code: Vec<_> = lines.collect();
         assert!(
             !code.is_empty() && source.windows(code.len()).any(|part| part == code),
-            "readme.rs is missing\n{block}"
+            "missing README example in readme.rs\n{block}"
         );
     }
 }
@@ -47,6 +47,8 @@ fn snapshots() {
 
 #[cfg(not(target_family = "wasm"))]
 fn write() -> Result<(), (pakke::PakError, String)> {
+    use pakke::Pak;
+
     #[derive(Pak)]
     struct Save {
         name: String,
@@ -62,6 +64,8 @@ fn write() -> Result<(), (pakke::PakError, String)> {
 
 #[cfg(not(target_family = "wasm"))]
 fn read() -> Result<(), (pakke::PakError, String)> {
+    use pakke::Pak;
+
     #[derive(Pak, Debug)]
     struct Save {
         name: String,

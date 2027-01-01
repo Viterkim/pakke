@@ -30,7 +30,7 @@ use plan::{Hook, Plan, Planner, Types};
 use plan::{When, format_problems};
 use shape::{Form, Node, written};
 
-/// Use [`old_shape()`] once per saved [`shape`](crate::shape()).
+/// Stores the conversion plan for a saved [`shape`](crate::shape()). Call [`old_shape()`] once per shape.
 ///
 /// To [`convert`](Self::convert) rows of different types, put each `OldShape<T>` in a
 /// `Vec<OldShape>` with `.into()`. Use `Vec<OldShape<PakAnySecret>>` if any type contains secrets.
@@ -617,7 +617,7 @@ pub fn read_file<T: Pak + 'static>(
     read(migration.as_deref(), budget, "", bytes)
 }
 
-/// Pass the saved [`shape`](crate::shape()) once, then call [`OldShape::decode`] on each row.
+/// Prepares a conversion from the saved [`shape`](crate::shape()) to `T`. Call [`OldShape::decode`] on each row.
 /// You can share the result across threads.
 ///
 /// Same rules as [`load`](crate::load()), except you can rename the outermost struct or enum without `was`.
@@ -657,7 +657,7 @@ pub fn old_shape<T: Pak>(name: &str, shape: &str) -> Result<OldShape<T>, (PakErr
     }
 }
 
-const MIXED_UP: &str = "the first argument is the shape and the name goes there, so swap them";
+const MIXED_UP: &str = "expected the name first and the shape second, swap them";
 
 fn is_shape(name: &str) -> bool {
     name.starts_with("format ")
@@ -757,7 +757,7 @@ fn comparison_report(
             if moved.in_types(&moved.find_problems(budget)?).is_empty() {
                 let _ = writeln!(
                     hints,
-                    "{} is only in what's saved and {} is only in your type. Renamed? Then `#[pak(was = \"{}\")]`",
+                    "{} only appears in the saved data and {} only in the current type. For a rename, mark the new field `#[pak(was = \"{}\")]`",
                     plan.changes[rename.removed].path, plan.changes[rename.new].path, rename.was
                 );
             }
@@ -769,7 +769,7 @@ fn comparison_report(
                 let (was, now) = (was.name(), now.name());
                 let _ = writeln!(
                     hints,
-                    "load says it's another type now, for that put `#[pak(was = \"{was}\")]` on {now}"
+                    "`load` treats {now} as a different type. For a rename, put `#[pak(was = \"{was}\")]` on {now}"
                 );
             }
         }
@@ -777,7 +777,7 @@ fn comparison_report(
         if name == Name::Same
             && let Some((0, _)) = namesake(&old, &new, &types)
         {
-            hints.push_str("load says it's another type now, nothing in it is called what it was. Put a `#[pak(was = \"..\")]` on what's still there\n");
+            hints.push_str("`load` treats the file as a different type because no field or variant names match. Mark renamed fields and variants with `#[pak(was = \"..\")]`\n");
         }
 
         let mut lower = Vec::new();
@@ -843,7 +843,7 @@ fn comparison_report(
         .map(|&index| plan.problems[index].in_file());
     let collisions = plan.collisions.iter().map(|collision| {
         format!(
-            "two {} in {} that are the same without {}",
+            "two {} in {} that become identical after removing {}",
             collision.what, collision.path, collision.without
         )
     });

@@ -1,6 +1,12 @@
+# 0.0.5
+
+`pakke::protocol` now starts with `pakke wire 0` instead of the crate version. It stays 0 through 0.0.x, so it won't tell you when two releases pack differently. Use the same pakke on both ends.
+
+Pakke can pack `f32` and `f64` columns as integers without losing a bit and store repeated wide values once per column. To round a float to hundredths, use `#[pak(as = PakFixed<100>)]`.
+
 # 0.0.4
 
-Compare `pakke::protocol` when you connect instead of `shape`, it has the pakke version in it.
+Added `pakke::protocol`. In 0.0.4 its first line used the crate version.
 
 There's `PakBytes<T>` now when you want to send a message you already packed, and `encode_to_sign` for bytes you can sign or hash across versions. You can also call `longest_len` to check how big a value can get before encoding it.
 
@@ -11,8 +17,6 @@ If a message is longer than its own `max_len` you get `PakReason::MessageTooLong
 You can put `max_len` on `Result`, `Box`, `Rc` and `Arc` fields now, and `item(max_len = 32)` to limit each string in a list.
 
 Some `assert_shape` tests will fail once, delete the file and run them again.
-
-Packs better.
 
 # 0.0.3
 

@@ -224,6 +224,14 @@ impl Number {
             .strip_prefix("NonZero<")
             .and_then(|label| label.strip_suffix('>'));
         let nonzero = inner.is_some();
+        if let Some(per) = label.strip_prefix("PakFixed<") {
+            let per = per.strip_suffix('>')?.parse().ok()?;
+            return Some(Self {
+                what: What::Fixed { per },
+                bits: 64,
+                nonzero: false,
+            });
+        }
         let (what, bits) = match inner.unwrap_or(label) {
             "u8" => (What::Unsigned, 8),
             "u16" => (What::Unsigned, 16),
@@ -260,7 +268,7 @@ impl Number {
         let bytes = (self.bits / 8) as u8;
         match self.what {
             What::Unsigned => Kind::unsigned(bytes),
-            What::Signed => Kind::signed(bytes),
+            What::Signed | What::Fixed { per: _ } => Kind::signed(bytes),
             What::Float => Kind::float(bytes),
             What::Bool => bool::KIND,
             What::Char => char::KIND,
@@ -273,6 +281,7 @@ pub enum What {
     Unsigned,
     Signed,
     Float,
+    Fixed { per: u32 },
     Bool,
     Char,
 }
@@ -338,7 +347,7 @@ fn parse_with<'t>(text: &'t str, budget: Option<&Budget>) -> Result<Vec<Node<'t>
 
 #[cold]
 fn wrong(line: u64) -> PakError {
-    PakError::invalid("the shape stops making sense at this line", Some(line))
+    PakError::invalid("invalid shape at line number", Some(line))
 }
 
 struct Written {
@@ -738,7 +747,7 @@ fn columns(nodes: &mut [Node<'_>], index: usize, depth: usize) -> Result<usize, 
             flat = match number.what {
                 What::Unsigned | What::Signed => number.bits == 8 && !number.nonzero,
                 What::Float => true,
-                What::Bool | What::Char => false,
+                What::Bool | What::Char | What::Fixed { per: _ } => false,
             };
             if number.bits == 128 { 2 } else { 1 }
         }

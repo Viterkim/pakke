@@ -19,10 +19,10 @@ use core::{any::type_name, cell::Cell, mem::ManuallyDrop};
 /// For your own byte format implement [`encode_data`](Self::encode_data) and [`Pak::decode_data`].
 #[diagnostic::on_unimplemented(
     message = "pakke can't send `{Self}`",
-    note = "put `#[derive(Pak)]` on it when it's your own type, or `#[pak(as = String)]` on the field when it's somebody else's",
-    note = "one you write by hand needs two impls, `encode_data` goes in `impl Encode` and `decode_data` in `impl Pak`",
-    note = "a type from `zeroize`, `uuid`, `jiff` or `arrayvec` needs the feature of pakke with that name",
-    note = "when it's a type parameter, put `#[pak(bound = \"A: Pak, B: Pak\")]` with all of them on the type"
+    note = "for your own type use `#[derive(Pak)]`. For a type from another crate try `#[pak(as = String)]` on the field",
+    note = "for a custom format implement `encode_data` in `impl Encode` and `decode_data` in `impl Pak`",
+    note = "for types from `zeroize`, `uuid`, `jiff` or `arrayvec`, enable the pakke feature with the same name",
+    note = "list all type parameters in a bound on the type, e.g. `#[pak(bound = \"A: Pak, B: Pak\")]`"
 )]
 pub trait Encode: Sized {
     /// `Vec<u8>` for plain messages, `PakSecretBytes` for messages with secrets.
@@ -39,8 +39,8 @@ pub trait Encode: Sized {
     /// Pakke counts at least 32 bytes per call.
     const MEMORY: usize = Self::INLINE;
 
-    /// [`shape`](super::shape()) can't see inside [`encode_data`](Self::encode_data). Bump this when its
-    /// format changes, including changes to nested types.
+    /// [`shape`](super::shape()) records this version for handwritten encoders. Bump the version
+    /// when the format changes, including changes to nested types.
     const VERSION: usize = 0;
 
     #[doc(hidden)]
@@ -76,7 +76,7 @@ pub trait Encode: Sized {
     #[doc(hidden)]
     const PLACE: Place = Place::NOTHING;
 
-    // Putting `MOST` in `PLACE` would give recursive types a const cycle just for checking a field limit.
+    // Including `MOST` in `PLACE` would create a const cycle when checking field limits on recursive types.
     #[doc(hidden)]
     const HELD: Held = Held::own(Self::MOST);
 
@@ -269,10 +269,10 @@ pub trait Encode: Sized {
 /// `Vec<T>` or `T` instead.
 #[diagnostic::on_unimplemented(
     message = "pakke can't read `{Self}`",
-    note = "something borrowed can only be sent, so read it into a type with `String` for `&str`, `Vec<T>` for `&[T]` and `T` for `&T`",
-    note = "put `#[derive(Pak)]` on it when it's your own type, or `#[pak(as = String)]` on the field when it's somebody else's",
-    note = "one you write by hand needs two impls, `encode_data` goes in `impl Encode` and `decode_data` in `impl Pak`",
-    note = "a type from `zeroize`, `uuid`, `jiff` or `arrayvec` needs the feature of pakke with that name"
+    note = "decode borrowed fields into owned values. Use `String` for `&str`, `Vec<T>` for `&[T]` and `T` for `&T`",
+    note = "for your own type use `#[derive(Pak)]`. For a type from another crate try `#[pak(as = String)]` on the field",
+    note = "for a custom format implement `encode_data` in `impl Encode` and `decode_data` in `impl Pak`",
+    note = "for types from `zeroize`, `uuid`, `jiff` or `arrayvec`, enable the pakke feature with the same name"
 )]
 pub trait Pak: Encode {
     #[doc(hidden)]
@@ -410,7 +410,7 @@ pub trait Pak: Encode {
     fn decode_data(reader: &mut Reader<'_>) -> Result<Self, PakError>;
 }
 
-/// Write your fields here in [`Encode::encode_data`].
+/// Writes fields in [`Encode::encode_data`].
 pub struct Writer {
     pub(super) bytes: Buffer,
     pub(super) start: usize,
@@ -455,7 +455,7 @@ pub struct Budget {
     pub error: ManuallyDrop<Cell<Option<PakError>>>,
 }
 
-/// Read your fields here in [`Pak::decode_data`].
+/// Reads fields in [`Pak::decode_data`].
 pub struct Reader<'a> {
     pub(super) rest: &'a [u8],
     pub(super) total: usize,

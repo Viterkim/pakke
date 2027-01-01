@@ -113,7 +113,7 @@ impl<'ast> FieldBounds<'_, 'ast> {
 
     fn parts(&mut self, ty: &'ast Type) {
         match ty {
-            // Put the bound on T, rustc can't choose between &'a T and &'b T.
+            // Put the bound on T because rustc can't choose between &'a T and &'b T.
             Type::Reference(reference) if !self.is_unsized(&reference.elem) => {
                 let mentions = self.mentions;
                 match &*reference.elem {
@@ -359,7 +359,7 @@ pub fn check_recursive_reference(ty: &Type, name: &Ident) -> syn::Result<()> {
             {
                 return Err(syn::Error::new_spanned(
                     reference,
-                    "whoever reads this can't have the type right in itself, so put the reference in a Box and read it into a `Box` of the owned type",
+                    "the owned type can't contain itself directly. Wrap the recursive reference in a Box and decode into a Box of the owned type",
                 ));
             }
             check_recursive_reference(to, name)
@@ -391,7 +391,7 @@ pub fn check_recursive_reference(ty: &Type, name: &Ident) -> syn::Result<()> {
     }
 }
 
-// Looking inside a Vec can give rustc a cycle on recursive types.
+// Inspecting the element type of a recursive Vec can trigger a cycle in rustc.
 fn hidden_borrow(ty: &Type) -> Option<&Type> {
     let ty = item(ty, "option", "Option").unwrap_or(ty);
     let Type::Path(path) = ty else {
@@ -432,7 +432,7 @@ pub fn holds(ty: &Type, name: &Ident) -> bool {
     holds.1
 }
 
-// Only here so rustc points at the borrowed field when you try to decode.
+// The Readable bounds let rustc point to the borrowed field when decoding fails to compile.
 pub fn readable(
     generics: &mut Generics,
     name: &Ident,
@@ -696,7 +696,7 @@ pub fn add_bounds(
         return;
     }
 
-    // Without T: Pak, failing on the second T in [T; 2] leaves the first unwiped.
+    // Without T: Pak, the decoder can't wipe the first element of [T; 2] if the second fails to decode.
     if direction.is_decode() {
         let mut parts = Vec::new();
         for field in body.fields().filter(|field| is_secret(field)) {
@@ -725,8 +725,9 @@ pub fn add_bounds(
     for field in body.fields().filter(|field| field.send_as.is_some()) {
         let mut ty = &field.ty;
         let mut wire = field.wire();
-        while let Conversion::Option(inner, target) | Conversion::Vec(inner, target) =
-            conversion(ty, wire)
+        while let Conversion::Option(inner, target)
+        | Conversion::Vec(inner, target)
+        | Conversion::Array(inner, target, _) = conversion(ty, wire)
         {
             ty = inner;
             wire = target;

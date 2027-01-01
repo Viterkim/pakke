@@ -156,7 +156,7 @@ pub fn mixed_up(old: &[Part<'_>], new: &[Part<'_>], places: &[Option<usize>]) ->
 
     match (positional(old), positional(new)) {
         (true, _) if new.is_empty() => Some(Mixed::Fields(
-            "has fields in what's saved and none in your type",
+            "had positional fields but your new type has none",
         )),
         (true, true) => {
             let place = |part: &Part<'_>| part.name.parse::<usize>().unwrap_or(usize::MAX);
@@ -168,21 +168,21 @@ pub fn mixed_up(old: &[Part<'_>], new: &[Part<'_>], places: &[Option<usize>]) ->
             let removed = old.iter().any(|old| !is_in(new, old));
             let last = end(old);
             if last > end(new) || removed && !added.is_empty() {
-                let reason = "has a field in what's saved that isn't in your type, and without names it could be any of them";
+                let reason = "lost an unnamed field. Without a name for each field, pakke can't tell which field you removed";
                 return Some(Mixed::Fields(reason));
             }
 
             let inserted = added.into_iter().any(|new| Some(place(new)) < last);
             inserted.then_some(Mixed::Fields(
-                "has a field in your type that isn't in what's saved and isn't at the end, and without names it could be any of them",
+                "has a new positional field before the end. Without a name for each field, pakke can't tell which field you inserted",
             ))
         }
         (true, false) => Some(Mixed::Names(format!(
-            "has no names for its fields in what's saved, and your type has them. Say which one it was with `#[pak(was = \"{}\")]`, that's the first",
+            "had positional fields and now has named fields. Put `#[pak(was = \"{}\")]` on the new named field that matches the first saved position",
             old[0].name
         ))),
         (false, true) => Some(Mixed::Names(format!(
-            "has names for its fields in what's saved, and your type has none. Say which one it was with `#[pak(was = \"{}\")]`",
+            "had named fields and your type now has positional fields. Put `#[pak(was = \"{}\")]` on the matching unnamed field",
             old[0].name
         ))),
         (false, false) => None,
@@ -229,7 +229,7 @@ pub fn renamed<'n>(
     let missing = places.iter().position(Option::is_none);
     match missing.and_then(|index| names.nth(index)) {
         Some(name) => format!(
-            "{reason}. In there {name} isn't in your type. If it only has another name, put `#[pak(was = \"{name}\")]` on it"
+            "{reason}. The current type has no {name}. For a rename, tag the new field or variant `#[pak(was = \"{name}\")]`"
         ),
         None => reason.to_owned(),
     }
@@ -240,7 +240,7 @@ pub fn type_rename_hint(old: &Node<'_>, new: &Node<'_>) -> String {
     if both_derived && (old.type_args() == new.type_args() || old.type_args().is_empty()) {
         return match shares_names(old, new) {
             true => format!(
-                ". If that's only a new name, put `#[pak(was = \"{}\")]` on {}",
+                ". If you renamed the type, write `#[pak(was = \"{}\")]` on {}",
                 old.name(),
                 new.name()
             ),
@@ -269,7 +269,7 @@ pub fn type_rename_hint(old: &Node<'_>, new: &Node<'_>) -> String {
         None => node.label.to_owned(),
     };
     format!(
-        ". If that's only a new name, put it in the shape with `shape.replace(\"{}\", \"{}\")`",
+        ". If you renamed this type, edit the saved shape with `shape.replace(\"{}\", \"{}\")`",
         label(old),
         label(new)
     )

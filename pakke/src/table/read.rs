@@ -84,7 +84,7 @@ impl<'a> Table<'a> {
             self.row = 0;
             self.unread_rows = 0;
         } else {
-            // At most one column per unit. Reallocating can leave secrets behind.
+            // Reserve up to one column per unit because reallocation can copy secrets without wiping the old buffer.
             let columns = if self.budget.in_secret() {
                 slots.units
             } else {
@@ -504,7 +504,7 @@ impl<'t, 'a> Source<'a> for Scatter<'t, 'a> {
 
         let Some((value, rest)) = text.split_at_checked(length) else {
             return Err(self.fail(PakError::invalid(
-                "a text this long ends in the middle of a letter",
+                "string length splits a UTF8 character",
                 Some(length as u64),
             )));
         };

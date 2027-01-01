@@ -97,7 +97,7 @@ fn redacted(mut error: PakError) -> PakError {
         PakReason::NotSaved { start } => start.zeroize(),
         reason @ PakReason::ValueRefused { .. } => {
             *reason = PakReason::ValueRefused {
-                error: "there's a secret in it, so what your code said about it isn't shown".into(),
+                error: "pakke hid the error message because the value contains a secret".into(),
             };
         }
         PakReason::MaxLen { .. }

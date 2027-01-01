@@ -121,14 +121,14 @@ const fn hash_table_size<H>() -> usize {
 #[cold]
 fn random_order<H>(_: PhantomData<H>) -> PakError {
     PakError::new(
-        "a HashMap or HashSet has a random order so nobody else gets the same bytes to sign, use a BTreeMap or BTreeSet",
+        "HashMap and HashSet iteration order can vary between runs. For consistent bytes to sign, use a BTreeMap or BTreeSet",
     )
 }
 
 #[cold]
 fn duplicate(name: &str) -> PakError {
     PakError::new(format!(
-        "two of its {name}s are the same, and one of them would be lost"
+        "two {name}s are the same, so decoding would discard one entry"
     ))
 }
 
@@ -276,7 +276,7 @@ map!(
     },
 );
 
-// A duplicate drops the new key and the old value, either can be secret.
+// Inserting a duplicate would drop the new key and the old value. Either can contain a secret.
 macro_rules! fill_map {
     () => {
         fn add(&mut self, Pair(key, value): Pair<K, V>) -> Result<(), PakError> {
@@ -351,7 +351,7 @@ impl<T, B: Tree<T>> Sorted<T, B> {
 }
 impl<T, B: Tree<T>> Fill<T> for Sorted<T, B> {
     fn reserve(&mut self, count: usize) -> Result<(), PakError> {
-        // Moving the rows into the tree leaves a copy in the Vec.
+        // After moving rows into the tree, the Vec can still contain secret bytes.
         if cfg!(feature = "zeroize") || count < 3 {
             return Ok(());
         }

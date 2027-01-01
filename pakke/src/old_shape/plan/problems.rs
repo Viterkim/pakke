@@ -41,10 +41,10 @@ impl Problem {
     pub fn when(&self, path: &str) -> String {
         let field = &self.field;
         match (self.when, field == path) {
-            (When::Longer(max), true) => format!("there's more than {max} in it"),
-            (When::Longer(max), false) => format!("there's more than {max} in {field}"),
-            (When::Variant | When::Always, true) => "there's something in it".to_owned(),
-            (When::Variant | When::Always, false) => format!("{field} is in it"),
+            (When::Longer(max), true) => format!("the length exceeds {max}"),
+            (When::Longer(max), false) => format!("the length of {field} exceeds {max}"),
+            (When::Variant | When::Always, true) => "the saved field contains a value".to_owned(),
+            (When::Variant | When::Always, false) => format!("the saved value contains {field}"),
         }
     }
 }
@@ -76,19 +76,19 @@ impl Fix {
     fn text(self) -> &'static str {
         match self {
             Self::Field => {
-                "To keep it, leave the old field there, give the new one another name and a `#[pak(default)]`, and move it over yourself."
+                "Keep the old field and add a field with a different name and `#[pak(default)]`. Convert the old value after loading."
             }
             Self::Variant => {
-                "To keep one in a variant, leave the old variant there, give the new one another name and move it over yourself."
+                "Keep the old variant and add a variant with a different name. Convert the old variant after loading."
             }
             Self::Place => {
-                "To keep one without a name, leave it where it is, put the new one at the end with a `#[pak(default)]`, and move it over yourself."
+                "Keep the old field at the same index and append a field with `#[pak(default)]`. Convert the old value after loading."
             }
             Self::Key => {
-                "Two keys could reset to the same one, so for those `#[pak(reset)]` goes on the field with the whole map or set and throws all of it away. To keep it, leave that field there, give the new one another name and a `#[pak(default)]`, and move it over yourself."
+                "Resetting individual keys could create duplicates. Use `#[pak(reset)]` on the map or set field to discard the whole collection. To keep the data, add a field with a different name and `#[pak(default)]` and convert the old collection after loading."
             }
             Self::Whole => {
-                "Without a field around it there's no place for a `#[pak(reset)]`. Keep the old type for what's saved and make the new one out of it yourself."
+                "`#[pak(reset)]` requires an enclosing field. Load the saved data with the old type and convert the value yourself."
             }
             Self::NoHint => "",
         }
@@ -351,7 +351,7 @@ impl Planner<'_> {
             now = pair.new.map_or(now, |new| self.new[new].label.to_owned());
         }
 
-        let reason = format!("is saved as {was} and your type wants {now}{more}");
+        let reason = format!("is saved as {was} but the new type is {now}{more}");
         let problem = self.problem_at(link, &path, reason, fix)?;
         self.problem(pair, &path, problem)
     }

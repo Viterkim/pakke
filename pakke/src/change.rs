@@ -13,9 +13,9 @@ impl Display for PakChange {
         let path = &self.path;
         match self.kind {
             PakChangeKind::Missing => {
-                write!(f, "{path} is only in your type, so it got its default")
+                write!(f, "{path} is missing from the saved data. Pakke used the field's default")
             }
-            PakChangeKind::Unknown => write!(f, "{path} is only in what's saved"),
+            PakChangeKind::Unknown => write!(f, "{path} is missing from the current type"),
             PakChangeKind::Reset => write!(f, "{path} was reset"),
         }
     }

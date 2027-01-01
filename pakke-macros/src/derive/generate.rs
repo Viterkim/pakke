@@ -232,7 +232,7 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         let checks = fields.map(|field| {
             let (ty, at) = (field.wire(), body.at(name, shape, field));
             let msg = format!(
-                "{at} can only be sent, there's something borrowed in its type. Decode into another struct that has a `String` for a `&str`, a `Vec<T>` for a `&[T]` and a `T` for a `&T` in there"
+                "{at} contains borrowed data and only supports encoding. Decode into an owned type with `String` for `&str`, `Vec<T>` for `&[T]` and `T` for `&T`"
             );
             quote_spanned! {ty.span()=> const {
                 use #pakke::check_field as __pakke_check;

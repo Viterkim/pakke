@@ -139,11 +139,11 @@ pub const fn check_read<T: ReadIf<BORROWS>, const BORROWS: bool>() {}
 
 #[diagnostic::on_unimplemented(
     message = "pakke can't read `{Self}`",
-    label = "so nobody can read what this is in either",
-    note = "put `#[derive(Pak)]` on it when it's your own type",
-    note = "when it's handwritten it needs an `impl Pak` next to its `impl Encode`",
-    note = "when it only works with some numbers in the `<>`, say which with `#[pak(bound = \"{Self}: Pak\")]`",
-    note = "when nobody ever reads the type around it, an empty `#[pak(bound = \"\")]` leaves this check out"
+    label = "pakke needs `{Self}: Pak` to decode the enclosing type",
+    note = "use `#[derive(Pak)]` on your own type",
+    note = "for a handwritten encoder, add `impl Pak` alongside `impl Encode`",
+    note = "if only some const arguments support decoding, specify `#[pak(bound = \"{Self}: Pak\")]`",
+    note = "if you only encode the enclosing type, use `#[pak(bound = \"\")]` to skip this check"
 )]
 pub trait ReadIf<const BORROWS: bool> {}
 impl<T> ReadIf<true> for T {}
@@ -153,7 +153,7 @@ pub trait SentOnly<T>: Sized {
     const READ: bool = false;
 
     const ERROR: Failed = panic!(
-        "pakke can only send this type and not read it. When it borrows, read into one with `String` for `&str`, `Vec<T>` for `&[T]` and `T` for `&T`. When it's handwritten, it needs an `impl Pak` too"
+        "pakke can only encode this type. Decode borrowed fields into `String` for `&str`, `Vec<T>` for `&[T]` and `T` for `&T`. For a handwritten encoder, add `impl Pak`"
     );
 
     fn pakke_read<'a, S: Source<'a>>(&self, _: &mut S) -> Result<T, Failed> {
@@ -246,7 +246,7 @@ impl<T: Encode> Wiped<PakBytes<T>> {
     pub const WIPED: bool = {
         assert!(
             PakBytes::<T>::SECRET,
-            "this `PakBytes<T>` already holds a plain `Vec<u8>`. Put `#[pak(secret)]` on `T` or on a field in it too"
+            "this `PakBytes<T>` already stores the message in a plain `Vec<u8>`. Mark `T` or one of its fields with `#[pak(secret)]`"
         );
         true
     };
@@ -265,7 +265,7 @@ impl<T: Encode> NotZeroize for Wiped<T> {
 pub const fn check_wiped(read: bool, wiped: bool) {
     assert!(
         wiped || !read,
-        "pakke has to wipe everything in a secret and it can't wipe this type, put `#[derive(Zeroize)]` on it or on what's in it, or send it next to the secret"
+        "pakke must wipe every field in a secret. Add `#[derive(Zeroize)]` to this type or its contents, or move this field outside the secret"
     );
 }
 
@@ -313,15 +313,15 @@ impl<T> KeepsBytes for Dropped<T> {}
 pub const fn check_secret_declared(wipes: bool) {
     assert!(
         !wipes,
-        "this type wipes itself, so there's a secret in it that errors and `explain` would print. Put `#[pak(secret)]` on this type or on a field in it, or a `Zeroizing` around that field. With an `as` on the type send it as a `Zeroizing`"
+        "this type wipes itself on drop, but errors and `explain` can print unmarked secrets. Put `#[pak(secret)]` on the type or a field, or wrap the field in `Zeroizing`. For `as` on the type, convert to a `Zeroizing` type"
     );
 }
 
 #[cfg(feature = "zeroize")]
 #[diagnostic::on_unimplemented(
-    message = "pakke has to wipe everything in a secret and it can't wipe `{Self}`",
-    label = "there's no `Zeroize` for this",
-    note = "put `#[derive(Zeroize)]` on it when it's your own type, or send it next to the secret"
+    message = "pakke must wipe every field in a secret and cannot wipe `{Self}`",
+    label = "`{Self}` does not implement `Zeroize`",
+    note = "add `#[derive(Zeroize)]` to your own type or move this field outside the secret"
 )]
 pub trait Wipe {
     fn zero(&mut self);

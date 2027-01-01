@@ -36,8 +36,9 @@ pub fn render<T: Encode>(value: &T, snapshot: bool) -> Result<String, (PakError,
 ///
 /// It decodes the message first, so a handwritten decoder can run twice.
 ///
-/// A bad tag can turn a password into a username, so a secret in one variant hides text and lists
-/// in the others. If decoding a type with secrets fails, the output can still show tags and sizes.
+/// A bad tag can make a decoder interpret a password as a username. When a variant contains a secret,
+/// pakke hides text and lists in the other variants. If decoding a type with secrets fails,
+/// the output can still show tags and sizes.
 pub fn explain_bytes<T: Pak>(bytes: &[u8]) -> String {
     let levels = const { own_levels::<T>() };
     Budget::with(|budget| {
@@ -188,23 +189,23 @@ pub fn reason(error: &PakError) -> String {
         PakReason::Allocation { error, .. } => error.to_string(),
         PakReason::Truncated => "truncated".into(),
         PakReason::Empty => "an empty file".into(),
-        PakReason::NotSaved { start } => format!("not a file from save, it starts with {start}"),
+        PakReason::NotSaved { start } => format!("missing save header, file starts with {start}"),
         PakReason::CutOff { bytes, all: None } => format!("cut off after {bytes} bytes"),
         PakReason::CutOff {
             bytes,
             all: Some(all),
         } => format!("cut off after {bytes} of {all} bytes"),
         PakReason::OtherType { saved, wanted } => {
-            format!("there's a {saved} in the file and no {wanted}")
+            format!("expected {wanted}, found {saved} in the file")
         }
-        PakReason::NoFile { path } => format!("there's no {path}"),
+        PakReason::NoFile { path } => format!("file {path} does not exist"),
         PakReason::File { path, msg, error } => format!("couldn't {msg} {path}, {error}"),
         PakReason::NotFlushed { path, error } => {
-            format!("{path} is saved, but a power cut can still undo that, {error}")
+            format!("saved {path} but failed to flush the directory. A power cut could undo the save, {error}")
         }
-        PakReason::OldCache { wanted } => format!("{wanted} has changed since this was cached"),
+        PakReason::OldCache { wanted } => format!("{wanted} changed since the cache was written"),
         PakReason::OtherFormat { format } => {
-            format!("it's from another pakke with format {format}")
+            format!("unsupported pakke format {format}")
         }
         PakReason::UnsaidSecret { msg } => msg.to_string(),
         PakReason::Invalid { msg, got: None } => msg.to_string(),
@@ -213,7 +214,7 @@ pub fn reason(error: &PakError) -> String {
             got: Some(got),
         } => format!("{msg}, got {got}"),
         PakReason::Broken => {
-            "something in the file has changed since it was saved, a flipped bit or a bad copy"
+            "invalid file length, checksum mismatch or trailing bytes. Check for a flipped bit or a bad copy"
                 .into()
         }
         PakReason::TypeChanged { error } | PakReason::ValueRefused { error } => error.to_string(),

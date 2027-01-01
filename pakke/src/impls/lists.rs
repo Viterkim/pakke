@@ -108,7 +108,7 @@ pub fn array<T: Pak, const N: usize>(
     }
     guard.disarm();
 
-    // Moving the array out leaves a copy of any secret fields in the Vec.
+    // After moving the array out, the Vec still contains a copy of any secret fields.
     #[cfg(feature = "zeroize")]
     {
         let array = values.drain(..).collect::<ArrayVec<T, N>>().into_inner();
@@ -243,7 +243,7 @@ list!(
     wipe |values, secret| {
         values.iter_mut().for_each(|value| value.wipe(secret));
 
-        // A smaller enum variant can leave bytes from the previous variant untouched.
+        // A smaller enum variant can share storage with secret bytes from the previous variant.
         values.clear();
         values.spare_capacity_mut().zeroize();
     },

@@ -114,7 +114,7 @@ impl Limit {
         if self.parts.iter().any(|part| part.at.to_string() == known) {
             return Err(syn::Error::new(
                 span,
-                "there's already a limit for this one",
+                "duplicate nested limit. Combine limits for the same item, key, value, variant or tuple field",
             ));
         }
 
@@ -122,7 +122,7 @@ impl Limit {
         parenthesized!(inside in input);
         let limit = Self::nested(&inside)?;
         if limit.is_empty() {
-            return Err(syn::Error::new(span, "put a `max_len = ..` in here"));
+            return Err(syn::Error::new(span, "expected a nested limit such as `max_len = 32`"));
         }
         self.parts.push(Part { at, span, limit });
         Ok(())
@@ -228,8 +228,8 @@ impl Limit {
         quote!(#pakke::Limited::limit(#through, #limits, |#through| #run))
     }
 
-    // Check each part at its own span so rustc underlines the bad one.
-    // The local const can't use a const generic like `max_len = N`. We only need the path here.
+    // Use each part's span so rustc underlines the invalid part of a nested limit.
+    // The local const can't use a const generic like `max_len = N`. Zero works because we only check the path.
     pub fn check(&self, ty: &Type, pakke: &TokenStream) -> TokenStream {
         let tree = self.tree(pakke, &|_| quote!(0));
         let mut checks = Vec::new();

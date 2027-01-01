@@ -26,7 +26,7 @@ pub fn expand(
     if let Some(lifetime) = input.generics.lifetimes().next() {
         return Err(syn::Error::new_spanned(
             lifetime,
-            "whoever reads this has to own it, so pak(as = Type) can't be on a type that borrows. Put it on the field",
+            "decoding requires an owned value. For a type with lifetime parameters, put pak(as = Type) on the field",
         ));
     }
 
@@ -277,7 +277,7 @@ fn fields(input: &DeriveInput) -> syn::Result<Vec<&Type>> {
         match attributes.find(|attribute| attribute.path().is_ident("pak")) {
             Some(attribute) => Err(syn::Error::new_spanned(
                 attribute,
-                "the pak(as = Type) on the type sends all of it as something else, so there's nothing to say about what's in it",
+                "pak(as = Type) converts the entire value before encoding. Remove pak attributes from fields and variants",
             )),
             None => Ok(()),
         }

@@ -14,7 +14,7 @@ pub fn conversions(
     if let Some(param) = generics.params.first() {
         return Err(syn::Error::new_spanned(
             param,
-            "pak(remote = Type) is for one type, so this one can't have parameters",
+            "pak(remote = Type) generates conversions for one concrete type. Remove the generic parameters from your copy",
         ));
     }
 
@@ -24,7 +24,7 @@ pub fn conversions(
     if may_grow && !body.is_enum() {
         return Err(syn::Error::new_spanned(
             remote,
-            "nobody else can make a struct that's #[non_exhaustive], so convert this one yourself with pak(as = Type)",
+            "only the defining crate can construct a #[non_exhaustive] struct. Use pak(as = Type) and implement the conversions yourself",
         ));
     }
 
@@ -64,7 +64,7 @@ pub fn conversions(
     let ours = quote!(#name);
     let (into, back) = (arms(&theirs, &ours, false), arms(&ours, &theirs, false));
     let copy = arms(&theirs, &ours, true);
-    // Match on Empty directly. rustc wants an arm for &Empty.
+    // Match on Empty directly because rustc requires a match arm for &Empty.
     let value = |is_borrowed: bool| match (shapes.is_empty(), is_borrowed) {
         (true, true) => quote_spanned!(span=> *value),
         (true, false) => quote_spanned!(span=> *&value),
@@ -80,7 +80,7 @@ pub fn conversions(
                 value: TokenStream| match may_grow {
         true => {
             let message =
-                format!("this value isn't in {name}, so {name} needs a new variant for it");
+                format!("the remote enum has an unknown variant. Add the variant to {name}");
             quote! {
                 impl ::core::convert::TryFrom<#given> for #name #bounds {
                     type Error = #pakke::PakError;

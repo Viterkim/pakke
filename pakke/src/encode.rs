@@ -25,8 +25,31 @@ pub type Buffer = Vec<u8>;
 /// Encodes one message into a `Vec<u8>` or, for secrets, a `PakSecretBytes` that wipes itself on drop.
 /// Borrow either as `&[u8]`. To reuse a buffer see [`encode_into`](crate::encode_into()).
 ///
-/// You can send `"Katten"` for a `String` and `&players[10..20]` for a `Vec<Player>`. Watch out for
-/// arrays, they leave out the length. Send `&numbers[..]` for a `Vec<u8>`.
+/// You can send `"Katten"` for a `String` and `&players[10..20]` for a `Vec<Player>`. For a
+/// `Vec<u8>`, send `&numbers[..]` because the array encoding omits the length.
+///
+/// Pakke can pack a list by column, storing repeated ids once and preserving every bit of
+/// `f32` and `f64` values. Use [`PakFixed`](crate::PakFixed) to round a float on purpose.
+///
+/// `max_len` counts bytes of UTF8 on encode and decode.
+///
+/// ```rust
+/// use pakke::Pak;
+///
+/// #[derive(Pak)]
+/// struct Player {
+///     #[pak(max_len = 32)]
+///     name: String,
+///     score: u32,
+/// }
+///
+/// let player = Player {
+///     name: "ø".repeat(17),
+///     score: 85,
+/// };
+///
+/// assert!(pakke::encode(&player).is_err());
+/// ```
 #[inline]
 #[track_caller]
 pub fn encode<T: Message + ?Sized>(value: &T) -> Result<T::Sent, (PakError, String)> {
@@ -36,14 +59,14 @@ pub fn encode<T: Message + ?Sized>(value: &T) -> Result<T::Sent, (PakError, Stri
     }
 }
 
-/// Use this on both ends to sign or hash a value. The bytes stay the same across versions of pakke.
+/// Encodes a value for signing or hashing. Use this on both ends for the same bytes across pakke versions.
 ///
-/// Send the value with [`encode`]. How it packs lists can change between versions.
-/// The bytes you sign skip the message type's `max_len` and `max_items` and have no padding,
-/// so [`decode`](crate::decode()) can reject them for size or memory use.
+/// Send the value with [`encode`], since pakke can change how it packs lists between versions.
+/// For signing, pakke skips the message type's `max_len` and `max_items` and omits padding,
+/// so [`decode`](crate::decode()) can reject the signing bytes for size or memory use.
 ///
-/// A `HashMap` or `HashSet` can come out in a different order and a `SystemTime` can lose precision,
-/// so all three are errors. Floats count bit by bit, so `-0.0` isn't `0.0` and two NaNs can differ.
+/// Pakke rejects `HashMap` and `HashSet` because iteration order can vary, and `SystemTime` because
+/// of rounding. Pakke encodes every float bit, so `-0.0` differs from `0.0` and two NaNs can differ.
 ///
 /// An [`encode`] inside your own `impl Encode` uses the signing format only with `std`.
 /// It checks the inner message's limits either way.
@@ -67,7 +90,8 @@ pub fn encode_sent<T: Message + ?Sized>(value: &T) -> Result<T::Sent, PakError> 
     encode_with(value, writer)
 }
 
-/// Keep secrets out of `header`. The first reserve can leave an unwiped copy.
+/// Appends the message to `header`. Keep secrets out of the header because the first reserve
+/// can copy the header without wiping the original.
 pub fn encode_after<T: Message + ?Sized>(
     mut header: Vec<u8>,
     value: &T,
@@ -102,7 +126,7 @@ fn encode_with<T: Message + ?Sized>(value: &T, mut writer: Writer) -> Result<T::
 #[cfg(feature = "zeroize")]
 #[cold]
 fn undeclared_secret() -> PakError {
-    let msg = "something in here writes a secret and its type says that the bytes are a plain `Vec<u8>`. Put `type Bytes = PakSecretBytes` in the handwritten `impl Encode`";
+    let msg = "the encoder wrote a secret to a plain `Vec<u8>`. Set `type Bytes = PakSecretBytes` in your handwritten `impl Encode`";
     PakReason::UnsaidSecret { msg }.into()
 }
 
@@ -139,7 +163,7 @@ pub fn encode_into<T: Message<Sent: FitsIn<B>> + ?Sized, B: SentBytes>(
     }
 }
 
-/// How many bytes [`encode`] would write. Checks the same limits.
+/// Returns the number of bytes [`encode`] would write and checks the same limits.
 #[track_caller]
 pub fn encoded_len<T: Message + ?Sized>(value: &T) -> Result<usize, (PakError, String)> {
     measured::<T>("encoded_len", |writer| value.encode_root(writer))
@@ -206,7 +230,7 @@ pub fn encode_through<T: Encode>(
 /// [`encode`] accepts any [`Encode`], a slice of them or a `str`.
 #[diagnostic::on_unimplemented(
     message = "pakke can't send `{Self}`",
-    note = "put `#[derive(Pak)]` on it when it's your own type"
+    note = "use `#[derive(Pak)]` on your own type"
 )]
 pub trait Message: sealed::Sealed {
     /// The buffer type from [`encode`], [`Encode::Bytes`] for a sized value.
@@ -743,7 +767,7 @@ impl Writer {
         self.restore_outer();
         #[cfg(feature = "std")]
         OUTER.with(|outer| {
-            // Zero skips `charge_nested` and we'd miss the secret.
+            // With zero memory we skip `charge_nested`, which also marks nested secrets.
             #[cfg(feature = "zeroize")]
             let memory = memory.max(outer.nested_secret.get().into());
             outer.memory.set(outer.memory.get().saturating_add(memory));
@@ -771,8 +795,8 @@ impl Writer {
         self.secret
     }
 
-    /// Bytes written so far. The count can restart at 0 for each column of a packed list. In a handwritten impl
-    /// the bytes can still move to make room for the length.
+    /// Bytes written so far. The count can restart at 0 for each column of a packed list.
+    /// Pakke can shift bytes written by a handwritten encoder to make room for the length.
     pub fn position(&self) -> usize {
         self.bytes.len() - self.start + self.skipped
     }
@@ -1063,7 +1087,7 @@ impl Writer {
     }
 
     fn shorter(&mut self, count: usize, pack: Put<'_>, rows: Put<'_>) -> Result<(), PakError> {
-        // `widen` would move the bytes and we'd cut at the wrong offset.
+        // `widen` would move the bytes and invalidate the offset we use to truncate the buffer.
         let open = mem::replace(&mut self.open, NOT_OPEN);
         let max_bytes = mem::replace(&mut self.max_bytes, usize::MAX);
         let result = self.write_shorter(count, pack, rows);
@@ -1157,6 +1181,18 @@ impl Writer {
         }
     }
 
+    // Doubling the buffer can ask for twice the message, and the caller keeps that capacity.
+    fn reserve_chunks(&mut self, start: usize, chunk: usize, remaining: usize) {
+        if self.count_only {
+            return;
+        }
+
+        let bytes = (self.bytes.len() - start) as u64;
+        let estimate = (bytes + bytes / 16).saturating_mul(remaining as u64) / chunk as u64;
+        self.bytes
+            .reserve(estimate.min(RESERVE_AHEAD as u64) as usize);
+    }
+
     fn table_rows<T: Encode>(&mut self, values: &[T]) -> Result<(), PakError> {
         self.shorter(
             values.len(),
@@ -1218,7 +1254,8 @@ impl Writer {
         table.limits = self.limits;
 
         let mut is_small = true;
-        for _ in 0..count.div_ceil(chunk) {
+        let start = self.bytes.len();
+        for index in 0..count.div_ceil(chunk) {
             let used = Used::new(how);
             used.add_rows(count.min(chunk));
             let at = At {
@@ -1235,6 +1272,9 @@ impl Writer {
             let memory = self.finish(&table, columns)?;
             self.sizes.in_rows = self.sizes.in_rows.saturating_sub(used.longer.get());
             self.tables = self.tables.max(memory);
+            if index == 0 && count > chunk {
+                self.reserve_chunks(start, chunk, count - chunk);
+            }
             #[cfg(all(feature = "std", feature = "zeroize"))]
             self.mark_nested_secret();
             is_small &= table.clear();

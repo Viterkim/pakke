@@ -218,7 +218,7 @@ macro_rules! lane_slices {
     () => {
         #[inline]
         fn lanes(values: &[Self]) -> Option<&[Self::Lane]> {
-            // On 32 bit try_cast_slice can turn two usize into one u64.
+            // On 32 bit targets, try_cast_slice can interpret two usize values as one u64.
             if size_of::<Self>() != size_of::<Self::Lane>() {
                 return None;
             }
@@ -248,7 +248,7 @@ macro_rules! from_le_bytes {
     };
 }
 
-// Inlining loses the memcpy on misaligned slices.
+// With inlining, the compiler no longer emits memcpy for misaligned slices.
 #[inline(never)]
 fn copied<F, T>(from: &[F], value: impl Fn(&F) -> T) -> Option<Vec<T>> {
     let mut values = Vec::new();

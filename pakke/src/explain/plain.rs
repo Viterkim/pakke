@@ -22,7 +22,7 @@ impl Trace<'_> {
 
         self.reader.take(count)?;
         self.line(format_args!(
-            "{count} bytes of padding, the value needs more memory than the bytes before them allow"
+            "{count} bytes of padding to increase the memory budget for decoding this value"
         ))
     }
 
@@ -311,7 +311,7 @@ impl Trace<'_> {
             name => name,
         };
         panic!(
-            "{name} is a {}, its entries come in a random order. Put at most one entry in the message for this test",
+            "{name} is a {} with unpredictable iteration order. Use at most one entry in this test",
             ty.name
         );
     }

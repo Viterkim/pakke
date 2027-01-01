@@ -86,7 +86,7 @@ boxes!(Rc, |value| Rc::get_mut(value));
 #[cfg(target_has_atomic = "ptr")]
 boxes!(Arc, |value| Arc::get_mut(value));
 
-// Include Arc's refcounts even for Box and Vec or the same shape can get different padding.
+// Count Arc's refcounts for Box and Vec so the same shape always has the same padding.
 pub const fn shared_size<T: Encode>(pointer: usize) -> usize {
     pointer + crate::align_size(2 * 8, T::ALIGN) + 8
 }

@@ -82,7 +82,7 @@ pub fn sent_bytes(
             let recursive = add_sources(&ty, name, generics, bound.is_some(), &mut sources);
             if GUARDS && recursive && !secret {
                 let msg = format!(
-                    "there's a secret in `{}.{}`, so put `#[pak(secret)]` above that field",
+                    "`{}.{}` contains a secret. Mark the field with `#[pak(secret)]`",
                     name.unraw(),
                     field.label()
                 );

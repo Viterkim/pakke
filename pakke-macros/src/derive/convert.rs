@@ -2,13 +2,15 @@ use super::{GUARDS, Limit, bounds::borrowed_from, whole::is_plain};
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::{
-    GenericArgument, Ident, Path, PathArguments, PathSegment, Type, ext::IdentExt, spanned::Spanned,
+    Expr, GenericArgument, Ident, Path, PathArguments, PathSegment, Type, ext::IdentExt,
+    spanned::Spanned,
 };
 
 pub enum Conversion<'a> {
     Value,
     Option(&'a Type, &'a Type),
     Vec(&'a Type, &'a Type),
+    Array(&'a Type, &'a Type, &'a Expr),
 }
 
 fn std_type<'a>(mut ty: &'a Type, module: &str, name: &str) -> Option<&'a PathSegment> {
@@ -54,6 +56,15 @@ pub fn item<'a>(ty: &'a Type, module: &str, name: &str) -> Option<&'a Type> {
     (args.args.len() == 1).then_some(item)
 }
 
+fn array(ty: &Type) -> Option<(&Type, &Expr)> {
+    match ty {
+        Type::Group(group) => array(&group.elem),
+        Type::Paren(paren) => array(&paren.elem),
+        Type::Array(array) => Some((&array.elem, &array.len)),
+        _ => None,
+    }
+}
+
 pub fn conversion<'a>(ty: &'a Type, wire: &'a Type) -> Conversion<'a> {
     if let (Some(ty), Some(wire)) = (item(ty, "option", "Option"), item(wire, "option", "Option")) {
         return Conversion::Option(ty, wire);
@@ -61,6 +72,10 @@ pub fn conversion<'a>(ty: &'a Type, wire: &'a Type) -> Conversion<'a> {
 
     if let (Some(ty), Some(wire)) = (item(ty, "vec", "Vec"), item(wire, "vec", "Vec")) {
         return Conversion::Vec(ty, wire);
+    }
+
+    if let (Some((ty, _)), Some((wire, len))) = (array(ty), array(wire)) {
+        return Conversion::Array(ty, wire, len);
     }
 
     Conversion::Value
@@ -74,7 +89,9 @@ pub fn converted<'a>(ty: &'a Type, wire: &'a Type) -> &'a Type {
             let inside = boxes.find_map(|(module, name)| item(borrowed_from(ty), module, name));
             inside.map_or(ty, |ty| converted(ty, wire))
         }
-        Conversion::Option(ty, wire) | Conversion::Vec(ty, wire) => converted(ty, wire),
+        Conversion::Option(ty, wire)
+        | Conversion::Vec(ty, wire)
+        | Conversion::Array(ty, wire, _) => converted(ty, wire),
     }
 }
 
@@ -139,7 +156,7 @@ pub fn is_number(ty: &Type) -> bool {
     is_primitive(ty) && !is_text
 }
 
-// The third & makes rustc try FieldPieces first. Drop it and a secret can stay in memory.
+// The third & makes rustc try FieldPieces first. Without that impl a secret can remain in memory.
 pub fn field(ty: &Type, pakke: &TokenStream) -> TokenStream {
     let pieces = GUARDS.then(|| pieces(ty, pakke)).flatten();
     match pieces {
@@ -154,7 +171,7 @@ pub fn read(ty: &Type, pakke: &TokenStream, source: &Ident) -> TokenStream {
             let field = field(ty, pakke);
             quote_spanned!(ty.span()=> #field.pakke_read(#source))
         }
-        // Without the < rustc underlines the whole derive for a borrowed field.
+        // Without the leading `<`, rustc underlines the whole derive for a borrowed field.
         false => quote_spanned!(ty.span()=> <#pakke::Field<#ty>>::pakke_get(#source)),
     }
 }
@@ -186,7 +203,7 @@ pub fn keep(
 
 pub fn check_open(ty: &Type, at: &str, pakke: &TokenStream) -> TokenStream {
     let msg = format!(
-        "{at} is a secret here and its `as` would send it in the open. Leave the `as` out, a secret has its own `Pak`. On a type of your own it can also be `as = Zeroizing<String>`"
+        "the `as` conversion on {at} could expose a secret. Remove `as` to use the secret's `Pak` impl. For your own type you can also use `as = Zeroizing<String>`"
     );
     quote_spanned!(ty.span()=> {
         #[allow(unused_imports)]
@@ -236,6 +253,10 @@ pub fn limits_as(ty: &Type, wire: &Type, limit: &Limit, pakke: &TokenStream) -> 
             };
             quote!(#pakke::Most::sent_list::<#target>(#item, #max, #size))
         }
+        Conversion::Array(inner, target, len) => {
+            let item = limits_as(inner, target, &limit.item(), pakke);
+            quote!(#item.array(#len))
+        }
     }
 }
 
@@ -280,6 +301,10 @@ pub fn encode(
             let size = size(inner, pakke);
             quote!(#pakke::convert::send_vec::<#inner, #target, _>(#sink, #value, const { #size }, |#sink, #binding| #item))
         }
+        Conversion::Array(inner, target, _) => {
+            let item = encode(inner, target, quote!(#binding), pakke, binding, sink);
+            quote!(#pakke::convert::send_array::<#inner, #target, _, _>(#sink, #value, |#sink, #binding| #item))
+        }
     }
 }
 
@@ -312,6 +337,20 @@ pub fn decode(
                     #[allow(unused_imports)]
                     use #pakke::Fallback as _;
                     ::core::mem::drop(#pakke::Guard::new(#binding, |_, _| {}, #source).protect());
+                },
+                |#source, #binding| #item,
+            ))
+        }
+        Conversion::Array(inner, target, _) => {
+            let item = decode(inner, target, quote!(#binding), pakke, binding, source);
+            quote!(#pakke::convert::read_array::<#inner, #target, _, _>(
+                #source, #value,
+                |#binding, #source| {
+                    #[allow(unused_imports)]
+                    use #pakke::Fallback as _;
+                    for #binding in #binding.iter_mut() {
+                        ::core::mem::drop(#pakke::Guard::new(#binding, |_, _| {}, #source).protect());
+                    }
                 },
                 |#source, #binding| #item,
             ))

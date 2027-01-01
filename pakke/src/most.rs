@@ -2,7 +2,7 @@ use super::{Encode, Holds, Limits, MEMORY_PER_BYTE, Place, encode::length_of, sl
 
 /// Maximum encoded size in bytes. Use `max_len::<Position>()` as a const for your buffer size.
 ///
-/// If pakke can't work it out, the compile error names the field missing a limit. For a handwritten
+/// When a field lacks a limit, pakke names the field in the compile error. For a handwritten
 /// impl or recursive type, put `#[pak(max_len = ..)]` on the message type. With mutually recursive
 /// types rustc reports `cycle detected` even with a limit.
 pub const fn max_len<T: Encode>() -> usize {
@@ -23,7 +23,7 @@ const fn max_encoded_len<T: Encode>() -> usize {
     match (max, limits.open, limits.open_count) {
         (usize::MAX, Some(open), _) => open.fail("max_len"),
         (usize::MAX, None, Some(open)) if T::MAX_ITEMS == usize::MAX => open.fail("max_items"),
-        (usize::MAX, ..) => panic!("all the limits in this type together are more than a usize"),
+        (usize::MAX, ..) => panic!("the combined size limits reach or exceed usize::MAX"),
         (bytes, ..) => bytes,
     }
 }
@@ -70,21 +70,21 @@ impl Open {
     const fn fail(self, limit: &str) -> ! {
         let Some(field) = self.field else {
             panic!(
-                "this type has no limit, put it in a struct with a `#[pak(max_len = ..)]` on that"
+                "this type has no size limit. Wrap the value in a struct and put `#[pak(max_len = ..)]` on the struct"
             );
         };
         if self.can_limit_field {
             fail(&[
                 field,
-                " has no limit, put a `#[pak(max_len = ..)]` on it or on the type you send",
+                " has no length limit. Put `#[pak(max_len = ..)]` on the field or the message type",
             ]);
         }
         fail(&[
-            "nothing limits what's in ",
+            "unbounded data in ",
             field,
-            ", put a `#[pak(",
+            ". Put `#[pak(",
             limit,
-            " = ..)]` on the type you send",
+            " = ..)]` on the message type",
         ])
     }
 }
@@ -129,7 +129,7 @@ impl Most {
     };
     pub const UNLIMITED: Self = Self::text(usize::MAX).inside();
 
-    // Referring to `T::MOST` directly can cause a cycle even when nobody calls `max_len`.
+    // A direct reference to `T::MOST` can cause a const cycle even without a call to `max_len`.
     pub const fn of<T: Encode>() -> Self {
         T::MOST
     }

@@ -1,5 +1,9 @@
-use super::{CALL_MEMORY, Encode, Failed, Fill, Guard, Pak, PakError, Sink, Source, opaque_size};
+use super::{
+    CALL_MEMORY, Encode, Failed, Fill, Guard, Pak, PakError, Sink, Source, impls::wrong_length,
+    opaque_size,
+};
 use alloc::{boxed::Box, string::String, vec::Vec};
+use arrayvec::ArrayVec;
 use core::{
     error::Error,
     fmt::{Display, Write},
@@ -13,8 +17,8 @@ pub type Boxed = Box<dyn Error + Send + Sync>;
 er_lib_callback! {
     #[diagnostic::on_unimplemented(
         message = "pakke can't use `{Self}` as an error",
-        note = "wrap it in your own type that fails with an `Error` or a `(YourError, String)`",
-        note = "in a generic type a pair needs `#[pak(bound = \"T: Display + FromStr<Err = (YourError, String)>\")]` on the type"
+        note = "wrap the value in a type whose conversion returns an `Error` or a `(YourError, String)` on failure",
+        note = "for a generic type with an error pair, add `#[pak(bound = \"T: Display + FromStr<Err = (YourError, String)>\")]`"
     )]
     pub trait Reason;
 }
@@ -44,7 +48,7 @@ pub fn read_vec<'a, T, W: Pak, S: Source<'a>>(
     mut read: impl FnMut(&mut S, W) -> Result<T, PakError>,
 ) -> Result<Vec<T>, PakError> {
     let secret = source.is_secret();
-    // `pop` can leave secret fields behind even in a plain list.
+    // After `pop`, even a plain list can contain secret bytes in its spare capacity.
     let mut pending = Guard::new(&mut values, |values, _| values.wipe(true), secret);
     source
         .budget()
@@ -60,6 +64,46 @@ pub fn read_vec<'a, T, W: Pak, S: Source<'a>>(
 
     converted.disarm();
     Ok(result)
+}
+
+pub fn send_array<T, W: Encode, S: Sink, const N: usize>(
+    sink: &mut S,
+    values: &[T; N],
+    mut send: impl FnMut(&mut S, &T) -> Result<W, PakError>,
+) -> Result<[W; N], PakError> {
+    let mut sent = ArrayVec::new();
+    let mut guard = Guard::new(&mut sent, wipe_all, sink.is_secret());
+    for value in values {
+        guard.push(send(sink, value)?);
+    }
+
+    guard.disarm();
+    sent.into_inner().map_err(|_| wrong_length())
+}
+
+pub fn read_array<'a, T, W: Pak, S: Source<'a>, const N: usize>(
+    source: &mut S,
+    values: [W; N],
+    wipe: fn(&mut ArrayVec<T, N>, bool),
+    mut read: impl FnMut(&mut S, W) -> Result<T, PakError>,
+) -> Result<[T; N], PakError> {
+    let secret = source.is_secret();
+    let mut values = ArrayVec::from(values);
+    let mut pending = Guard::new(&mut values, wipe_all, secret);
+    pending.reverse();
+
+    let mut result = ArrayVec::new();
+    let mut converted = Guard::new(&mut result, wipe, secret);
+    while let Some(value) = pending.pop() {
+        converted.push(read(source, value)?);
+    }
+
+    converted.disarm();
+    result.into_inner().map_err(|_| wrong_length())
+}
+
+fn wipe_all<W: Encode, const N: usize>(values: &mut ArrayVec<W, N>, secret: bool) {
+    values.iter_mut().for_each(|value| value.wipe(secret));
 }
 
 pub struct Owned<T: ?Sized>(PhantomData<T>);
@@ -97,8 +141,8 @@ pub fn charge<'a, T, W: Pak, S: Source<'a>>(source: &S, mut value: W) -> Result<
 #[diagnostic::on_unimplemented(
     message = "pakke can't send `{Self}` as `{W}`",
     note = "for String, implement Display on `{Self}`",
-    note = "for other types, implement `Into<{W}>` for `&{Self}` or `Clone + Into<{W}>` for `{Self}`, with `#[pak(remote = ..)]` on a copy of the type pakke does that",
-    note = "in a generic type the one for `&{Self}` needs a `#[pak(bound = \"...\")]` on the type. That's `T: Pak + Clone` when your `From` for a `&Thing<T>` asks for a `T: Clone`, and `for<'a> &'a T: Into<{W}>, T: From<{W}>` when the field is the `T`"
+    note = "for other types, implement `Into<{W}>` for `&{Self}` or `Clone + Into<{W}>` for `{Self}`. Use `#[pak(remote = ..)]` on a copy of the type to generate the conversion",
+    note = "for a generic type, specify the bounds for converting `&{Self}` with `#[pak(bound = \"...\")]`. Use `T: Pak + Clone` if `From<&Thing<T>>` requires `T: Clone`, or `for<'a> &'a T: Into<{W}>, T: From<{W}>` if the field type is `T`"
 )]
 pub trait ToWire<W, const TEXT: bool, Kind = ()> {
     fn to_wire(&self) -> Result<W, PakError>;
@@ -107,12 +151,14 @@ impl<T: Display> ToWire<String, true> for T {
     fn to_wire(&self) -> Result<String, PakError> {
         #[cfg(not(feature = "zeroize"))]
         let mut text = String::new();
-        // Reallocating a `String` can leave a copy of the secret behind.
+        // Reallocating a `String` can copy the secret without wiping the old buffer.
         #[cfg(feature = "zeroize")]
         let mut text = super::buffer::Text::default();
 
         if write!(text, "{self}").is_err() {
-            return Err(PakError::new("its Display failed"));
+            return Err(PakError::new(
+                "Display::fmt failed while converting the value to String",
+            ));
         }
 
         #[cfg(feature = "zeroize")]

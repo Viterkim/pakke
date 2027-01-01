@@ -324,7 +324,7 @@ impl Budget {
     #[cold]
     pub fn why(&self, _: Failed) -> PakError {
         let error = self.error.take();
-        error.unwrap_or_else(|| PakError::invalid("this failed without saying why", None))
+        error.unwrap_or_else(|| PakError::invalid("decoder failed without recording an error", None))
     }
 
     #[cfg_attr(fast, inline(always))]
@@ -695,7 +695,7 @@ impl<'a> Reader<'a> {
         // A handwritten type can embed a packed message from before it was marked secret.
         let secret = self.secret && !self.budget.secret.get();
         if count == 0 || secret {
-            return Err(PakError::invalid("this list can't have columns", None));
+            return Err(PakError::invalid("invalid column encoding for an empty list or a secret", None));
         }
         Ok(())
     }
@@ -961,7 +961,7 @@ pub fn read_varint(bytes: &mut &[u8]) -> Result<u64, PakError> {
     Ok(value)
 }
 
-// By value, so the reader around it can stay in registers.
+// Pass the slice by value so the caller can keep the reader in registers.
 #[inline(never)]
 fn long_varint(bytes: &[u8]) -> Result<(u64, &[u8]), PakError> {
     let mut value = 0;

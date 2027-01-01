@@ -241,7 +241,7 @@ pub fn memory(body: &Body, generics: &Generics, pakke: &TokenStream) -> Memory {
             Some(quote!(.saturating_add(<#wire as #pakke::Encode>::INLINE)))
         })
         .collect();
-    // At opt-level "z" a conversion calling decode again leaves extra copies on the stack, so allow 50% more.
+    // At opt-level "z", allow 50% more stack space for extra copies when a conversion calls decode again.
     let copies = (!converted.is_empty()).then(|| quote!(/ 2 * 3));
     let table = body
         .is_enum()

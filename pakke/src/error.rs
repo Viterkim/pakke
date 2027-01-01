@@ -10,7 +10,7 @@ use er::*;
 use super::Encode;
 
 const UNNAMED: [&str; 3] = ["list", "tuple", "map"];
-const TOO_LONG: &str = "a list or text in here is too long for a table";
+const TOO_LONG: &str = "a list or string exceeds the table size limit";
 
 /// [`encode`](crate::encode()) and [`decode`](crate::decode()) return `(PakError, String)` on failure. Match on
 /// `error.reason` and print the report to see the field and the line in your code.
@@ -83,7 +83,7 @@ impl PakError {
     #[doc(hidden)]
     #[cold]
     pub fn empty_enum<T>() -> Self {
-        Self::invalid("a type without values", None).in_field(type_name::<T>(), "tag")
+        Self::invalid("cannot decode an empty enum", None).in_field(type_name::<T>(), "tag")
     }
 
     #[doc(hidden)]
@@ -172,7 +172,7 @@ impl From<core::str::Utf8Error> for PakError {
     #[cold]
     fn from(error: core::str::Utf8Error) -> Self {
         Self::invalid(
-            "text stops being UTF8 at this byte",
+            "invalid UTF8 at byte offset",
             Some(error.valid_up_to() as u64),
         )
     }

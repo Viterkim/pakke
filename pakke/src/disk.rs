@@ -30,7 +30,7 @@ const MAX_NAME_BYTES: usize = 100;
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Writes the bytes from [`save`](crate::save()) to a temporary file and renames it over the old one.
-/// A crash leaves the old or the new file intact. With [`PakReason::NotFlushed`] the new file is already there.
+/// A crash preserves either the old file or the new file. [`PakReason::NotFlushed`] means the rename succeeded.
 ///
 /// Creates missing directories and tries to remove temporary files like `.settings.pak.pakke-..`
 /// older than a day.
@@ -47,7 +47,7 @@ pub fn save_file<T: Encode>(path: impl AsRef<Path>, value: &T) -> Result<(), (Pa
     }
 }
 
-/// Like [`load`](crate::load()) from disk. Returns [`PakReason::NoFile`] if the file is missing.
+/// Reads a saved file with [`load`](crate::load()). Returns [`PakReason::NoFile`] if the file is missing.
 ///
 /// With `#[pak(max_len = ..)]` on the type, allows up to 16 MiB extra for the header and shape.
 #[track_caller]
@@ -112,7 +112,7 @@ fn read(path: &Path, max: usize) -> Result<Vec<u8>, PakError> {
         budget.within(size, limit, "bytes in the file")
     })?;
 
-    // Reserve the extra byte for trailing data or a reallocation can leave a copy behind.
+    // Reserve an extra byte to detect trailing data. Reallocation can copy secrets without wiping the original.
     let mut bytes = Vec::new();
     let with_trailing_byte = expected.saturating_add(1);
     let capacity = with_trailing_byte.min(file_size.saturating_add(64));
@@ -157,7 +157,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), PakError> {
             Ok(()) => error,
             Err(cleanup) => Error::new(
                 error.kind(),
-                format!("{error}. {} is still there, {cleanup}", temp.display()),
+                format!("{error}. Couldn't remove temporary file {}, {cleanup}", temp.display()),
             ),
         };
         return Err(failed(path, "write")(error));
@@ -193,7 +193,7 @@ fn folder_of(path: &Path) -> &Path {
     }
 }
 
-// A rename would replace the symlink and leave its target untouched.
+// Follow the link first because renaming over a symlink replaces the link itself.
 fn follow_links(path: &Path) -> Result<PathBuf, Error> {
     let mut path = path.to_path_buf();
     for _ in 0..MAX_LINKS {

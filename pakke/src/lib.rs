@@ -78,7 +78,7 @@ pub use guard::{
     Dropped, FieldList, FieldPieces, FieldSecret, Hides, KeepsBytes, NotZeroize, Open, Wipe, Wiped,
     check_open, check_secret_declared, check_wiped, has_marks,
 };
-pub use impls::PakBytes;
+pub use impls::{PakBytes, PakFixed};
 #[doc(hidden)]
 pub use limits::{Limited, Limits, MessageMax, Part, Place};
 pub use longest::longest_len;
@@ -107,7 +107,7 @@ pub use sent::{FitsIn, SentBytes};
 pub use sent::{PlainBytes, check_unmarked};
 #[doc(hidden)]
 pub use shape::{Parts, Shape, marker};
-pub use shape::{protocol, shape, shape_names};
+pub use shape::{WIRE_VERSION, protocol, shape, shape_names};
 #[doc(hidden)]
 pub use table::{Slots, Walk, write::Block};
 pub use types::{Encode, Pak, Reader, Writer};
@@ -128,7 +128,7 @@ use table::{Kind, Lane};
 
 const FREE_MEMORY: usize = 8 << 20;
 const MEMORY_PER_BYTE: usize = 256;
-// Four bytes can ask for 16 million calls on empty values.
+// A four byte length can trigger 16 million calls to decode empty values.
 const CALL_MEMORY: usize = 32;
 
 const PADDING: &[u8] = b"pad";

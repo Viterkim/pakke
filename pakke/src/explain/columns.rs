@@ -7,7 +7,7 @@ use super::{
 use crate::{
     Kind, PakError, Reader,
     encode::{Buffer, varint},
-    table::{ARRAY_BYTES, BLOCK, CHUNK, LENGTH, Mode, Unit, VARIANT_MEMORY, column::Column},
+    table::{ARRAY_BYTES, BLOCK, CHUNK, LENGTH, Mode, VARIANT_MEMORY, column::Column},
 };
 use std::{fmt::Write, mem};
 
@@ -45,7 +45,7 @@ impl<'a> Trace<'a> {
     }
 
     fn contents(&mut self, ty: &Schema, rows: usize) -> Result<(), Stop> {
-        // A list of its own type would recurse forever.
+        // Stop at empty lists to avoid infinite recursion for types like `struct Node(Vec<Node>)`.
         if rows == 0 {
             return Ok(());
         }
@@ -368,15 +368,29 @@ fn layout(column: &Column<'_>, rows: usize, show: Show<'_>) -> String {
         Mode::Bits => format!("{rows} x {width} {bits}{from}"),
         Mode::Steps => {
             let start = show.base(column.base.wrapping_add(column.step));
-            let step = column.step as i64;
+            let step = show.step(column.step);
             format!("{rows} x {width} {bits}, start = {start}, step = {step}")
         }
-        Mode::Digits { radix: _, each } => format!("{rows} with {each} in a byte{from}"),
+        Mode::Digits { radix: _, each } => format!("{rows} values, {each} per byte{from}"),
         Mode::Patched { extra: _ } => {
             let patches = column.patches.as_ref().map_or(0, |patches| patches.count());
             format!("{rows} x {width} {bits}{from}, {patches} patched")
         }
         Mode::Varints => format!("{rows} varints"),
+        Mode::Scaled { divisor } => {
+            let whole = column.inside.as_ref().map_or_else(String::new, |inside| {
+                layout(&inside.column, rows, Show::Number("i64"))
+            });
+            let patches = column.patches.as_ref().map_or(0, |patches| patches.count());
+            match patches {
+                0 => format!("{whole}, divided by {divisor}"),
+                _ => format!("{whole}, divided by {divisor}, {patches} patched"),
+            }
+        }
+        Mode::Repeats => column.inside.as_ref().map_or_else(String::new, |inside| {
+            let index = layout(&inside.column, rows, Show::Number("u8"));
+            format!("{} different, {index}", inside.different.len())
+        }),
     }
 }
 
@@ -392,19 +406,8 @@ fn each_block(
         let count = remaining.min(BLOCK);
         remaining -= count;
 
-        let mut units: [Unit; 8] = [[0; 8]; 8];
-        column.block(&mut units[..column.kind.units()], count)?;
-
         let mut values = [0; BLOCK];
-        for (row, value) in values[..count].iter_mut().enumerate() {
-            *value = match column.kind.bytes {
-                1 => bytemuck::cast_slice::<Unit, u8>(&units)[row].into(),
-                2 => bytemuck::cast_slice::<Unit, u16>(&units)[row].into(),
-                4 => bytemuck::cast_slice::<Unit, u32>(&units)[row].into(),
-                _ => units.as_flattened()[row],
-            };
-        }
-
+        column.wide(&mut values[..count])?;
         if !each(&values[..count]) {
             return Ok(());
         }

@@ -42,6 +42,20 @@ fn format() -> ErTest {
     bytes((5u64..21).collect::<Vec<_>>(), &[33, 130, 5, 2])?;
     bytes([1u64, 0, 3, 2].repeat(4), &[33, 2, 0xb1, 0xb1, 0xb1, 0xb1])?;
 
+    let tenths: Vec<_> = (0..32).map(|x| f64::from(x) / 10.0).collect();
+    bytes(tenths, &[65, 194, 10, 130, 0, 2, 0])?;
+    bytes(
+        [1u64 << 62, 5].repeat(16),
+        &[
+            &[65, 128, 2, 64][..],
+            &(1u64 << 62).to_le_bytes(),
+            &5u64.to_le_bytes(),
+            &[1],
+            &[0xaa; 4],
+        ]
+        .concat(),
+    )?;
+
     let points: Vec<_> = (0..32).map(|x| Point { x, y: -3 }).collect();
     bytes(points, &[65, 130, 0, 2, 65, 5])?;
     let id = |x| if x % 8 == 3 { 1 << 35 } else { x };
@@ -105,6 +119,40 @@ fn never_longer_than_rows() -> ErTest {
                 .map(|list| (list.len() > 9).then_some(list))
                 .collect::<Vec<_>>(),
         )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn every_float_bit() -> ErTest {
+    let odd = [
+        f64::from_bits(0x7ff8_0000_0000_0123),
+        -f64::NAN,
+        -0.0,
+        f64::from_bits(1),
+        f64::INFINITY,
+        0.1 + 0.2,
+        f64::MAX,
+    ];
+    for divisor in [1.0, 8.0, 10.0, 1000.0, 3.0, 60.0, 255.0, 32768.0] {
+        let nice = (0..300).map(|x| f64::from(x * 7 % 200 - 90) / divisor);
+        let floats: Vec<_> = nice.chain(odd).collect();
+        let small: Vec<_> = floats.iter().map(|&float| float as f32).collect();
+
+        let bytes = encode(&(&floats, &small)).er_test()?;
+        let (floats2, small2): (Vec<f64>, Vec<f32>) = pakke::decode(&bytes).er_test()?;
+        assert!(
+            floats
+                .into_iter()
+                .map(f64::to_bits)
+                .eq(floats2.into_iter().map(f64::to_bits))
+        );
+        assert!(
+            small
+                .into_iter()
+                .map(f32::to_bits)
+                .eq(small2.into_iter().map(f32::to_bits))
+        );
     }
     Ok(())
 }
@@ -327,7 +375,10 @@ fn shared_types() -> ErTest {
 }
 
 #[cfg(feature = "std")]
-#[cfg_attr(target_family = "wasm", ignore = "it has no files")]
+#[cfg_attr(
+    target_family = "wasm",
+    ignore = "the wasm test runner has no filesystem"
+)]
 #[test]
 fn move_bytes() {
     #[derive(Pak)]
@@ -340,7 +391,10 @@ fn move_bytes() {
 }
 
 #[cfg(feature = "std")]
-#[cfg_attr(target_family = "wasm", ignore = "it has no files")]
+#[cfg_attr(
+    target_family = "wasm",
+    ignore = "the wasm test runner has no filesystem"
+)]
 #[test]
 #[should_panic(expected = "scores is a HashMap")]
 fn random_order() {

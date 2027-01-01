@@ -23,7 +23,7 @@ const CACHE: u8 = 0xff;
 
 const TEXT_MEMORY: usize = 16;
 
-/// Includes the [`shape`](crate::shape()) so [`load`] can read the file after you change the type.
+/// Encodes a value with its [`shape`](crate::shape()) so [`load`] can read the file after you change the type.
 /// In a table, store one shape for all the rows and read them with [`old_shape`](crate::old_shape()).
 #[track_caller]
 pub fn save<T: Encode>(value: &T) -> Result<T::Bytes, (PakError, String)> {
@@ -125,7 +125,7 @@ pub fn unpack(budget: &Budget, packed: &[u8]) -> Result<String, PakError> {
 
         if shape[previous.clone()].get(..shared).is_none() {
             return Err(PakError::invalid(
-                "a line of the shape shares more than there is",
+                "invalid prefix length for the previous line of the shape",
                 Some(shared as u64),
             ));
         }

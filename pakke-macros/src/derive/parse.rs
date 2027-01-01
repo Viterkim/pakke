@@ -60,7 +60,7 @@ pub fn options(attrs: &[Attribute]) -> syn::Result<Options> {
                 options.default = Some(meta.path);
                 Ok(())
             } else if meta.path.is_ident("reset") {
-                Err(meta.error("pak(reset) goes on the field whose old value can be thrown away"))
+                Err(meta.error("put pak(reset) on the field whose old value you can discard"))
             } else if meta.path.is_ident("was") {
                 options.was.push(old_name(&meta.value()?.parse()?)?);
                 Ok(())
@@ -95,33 +95,33 @@ fn check_send_as(options: &Options) -> syn::Result<()> {
         return match options.limit.first_part() {
             Some(part) => Err(syn::Error::new(
                 part,
-                "this goes on the field, on the type only pak(max_len = ...) for the whole message",
+                "put nested limits on the field. Use pak(max_len = ...) on the type to limit the whole message",
             )),
             None => Ok(()),
         };
     };
 
     let message = if options.secret {
-        "pak(secret) can't be combined with pak(as = Type), send it as something that's a secret itself like Zeroizing<String>"
+        "replace pak(secret) and pak(as = Type) with a conversion to a secret type, like pak(as = Zeroizing<String>)"
     } else if options.default.is_some() {
-        "pak(default) can't be combined with pak(as = Type), it goes on the field or on the type this gets sent as"
+        "with pak(as = Type), put pak(default) on the field or on the target type"
     } else if !options.was.is_empty() {
-        "nobody sees the name of a type with pak(as = Type), so there's no old one to find with pak(was)"
+        "pak(as = Type) omits the original type name from the saved shape, so pak(was) can't match it"
     } else if options.max_items.is_some() {
-        "pak(max_items = ...) can't be combined with pak(as = Type), it goes on the type this gets sent as"
+        "with pak(as = Type), put pak(max_items = ...) on the target type"
     } else if options.remote.is_some() {
-        "pak(remote = Type) makes the conversions for a copy of a type, and pak(as = Type) needs your own"
+        "choose pak(remote = Type) to generate conversions for your copy of Type or pak(as = Type) to use your own conversions"
     } else if options.check.is_some() {
-        "pak(as = Type) already asks TryFrom or FromStr, so the check goes in there"
+        "with pak(as = Type), validate the value in TryFrom or FromStr and remove pak(check)"
     } else {
         return Ok(());
     };
     Err(syn::Error::new_spanned(wire, message))
 }
 
-const UNUSED_DEFAULT: &str = "a secret can only be read when nothing in it changed, so pak(default) never gets used in there";
+const UNUSED_DEFAULT: &str = "Pakke requires an unchanged shape to read a secret, so pak(default) never applies inside a secret";
 
-const UNUSED_RESET: &str = "a secret can only be read when nothing in it changed, so put pak(reset) on the field that holds it";
+const UNUSED_RESET: &str = "Pakke requires an unchanged shape to read a secret, so put pak(reset) on the field containing the whole secret";
 
 pub fn check_fields(body: &Body, name: &Ident, options: &Options) -> syn::Result<()> {
     if let Body::Enum(variants) = body {
@@ -177,7 +177,7 @@ pub fn check_was(names: &[(String, &[LitStr])]) -> syn::Result<()> {
         if !seen.insert(name.value()) {
             return Err(syn::Error::new_spanned(
                 name,
-                "only one of them can have been called that",
+                "duplicate old name in pak(was). Each old name must identify a single field or variant",
             ));
         }
     }
@@ -190,7 +190,7 @@ pub fn check_was(names: &[(String, &[LitStr])]) -> syn::Result<()> {
                 if next == name {
                     return Err(syn::Error::new_spanned(
                         first,
-                        "a file from before they swapped names looks the same as one from today, so nobody can tell. Give one of them a new name",
+                        "pak(was) forms a cycle. Pakke can't distinguish the old names from the new ones, so give one field or variant a fresh name",
                     ));
                 }
 
@@ -218,7 +218,7 @@ fn check_secret(secret: &Path) -> syn::Result<()> {
     ))
 }
 
-// Without the feature, `as` could copy a `Zeroizing` into a buffer we never wipe.
+// Without the zeroize feature, `as` could copy a `Zeroizing` value into a buffer Pakke never wipes.
 pub fn check_zeroizing(ty: &Type) -> syn::Result<()> {
     if cfg!(feature = "zeroize") {
         return Ok(());
@@ -229,7 +229,7 @@ pub fn check_zeroizing(ty: &Type) -> syn::Result<()> {
     match names.contains("Zeroizing") {
         true => Err(syn::Error::new_spanned(
             ty,
-            "a Zeroizing is a secret, that needs the `zeroize` feature of pakke",
+            "Zeroizing values are secret. Enable Pakke's `zeroize` feature",
         )),
         false => Ok(()),
     }
@@ -261,7 +261,7 @@ pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()>
                 value(meta, &mut field.check, "duplicate pak(check = ...)")
             } else if meta.path.is_ident("max_items") {
                 Err(meta.error(
-                    "pak(max_items = ...) counts everything in the message, so it goes on the type. For this list alone put pak(max_len = ...) on the field",
+                    "put pak(max_items = ...) on the type to limit the total item count in the message. Use pak(max_len = ...) on the field to limit just this list",
                 ))
             } else if meta.path.is_ident("default") {
                 if field.missing.is_some() {
@@ -279,7 +279,7 @@ pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()>
                 }
                 if meta.input.peek(Token![=]) {
                     return Err(meta.error(
-                        "pak(reset) has no value of its own, write it like pak(default = 80, reset)",
+                        "pak(reset) accepts no value. Specify the default separately, as in pak(default = 80, reset)",
                     ));
                 }
 
@@ -326,35 +326,35 @@ pub fn field_options(attrs: &[Attribute], field: &mut Member) -> syn::Result<()>
     if let Some(limit) = field.limit.first() {
         return Err(syn::Error::new(
             limit,
-            "a skipped field isn't sent, so there's no length for max_len to check",
+            "Pakke skips encoding this field, so remove either pak(skip) or its length limit",
         ));
     }
 
     if let Some(check) = &field.check {
         return Err(syn::Error::new_spanned(
             check,
-            "a skipped field isn't sent, so there's nothing to check",
+            "Pakke never validates skipped fields, so remove either pak(skip) or pak(check)",
         ));
     }
 
     if let Some(was) = field.was.first() {
         return Err(syn::Error::new_spanned(
             was,
-            "a skipped field isn't sent, so there's nothing to find under its old name",
+            "Pakke ignores old names for skipped fields, so remove either pak(skip) or pak(was)",
         ));
     }
 
     if field.reset {
         return Err(syn::Error::new_spanned(
             &field.ty,
-            "a skipped field isn't sent, so there's no old value to reset",
+            "Pakke ignores old values for skipped fields, so remove either pak(skip) or pak(reset)",
         ));
     }
 
     if field.missing.is_some() {
         return Err(syn::Error::new_spanned(
             &field.ty,
-            "a skipped field always gets its Default, so remove either pak(skip) or pak(default)",
+            "Pakke always uses Default::default() for a skipped field, so remove either pak(skip) or pak(default)",
         ));
     }
 
@@ -367,12 +367,12 @@ pub fn variant_options(variant: &syn::Variant) -> syn::Result<Vec<LitStr>> {
         attribute.parse_nested_meta(|meta| {
             if meta.path.is_ident("reset") {
                 return Err(meta.error(
-                    "pak(reset) goes on a field in the variant. For a variant that's gone put pak(default) on the enum",
+                    "put pak(reset) on a field of the variant. To handle removed variants, put pak(default) on the enum",
                 ));
             }
             if !meta.path.is_ident("was") {
                 return Err(meta.error(
-                    "expected pak(was = \"OldName\") on a variant, everything else goes on its fields or on the enum",
+                    "variants only support pak(was = \"OldName\"). Put other attributes on fields or on the enum",
                 ));
             }
 

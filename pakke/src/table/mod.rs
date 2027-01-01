@@ -1,4 +1,5 @@
 pub mod column;
+pub mod inside;
 pub mod pack;
 pub mod plan;
 pub mod read;
@@ -372,7 +373,10 @@ pub trait Walk {
 pub const BASE: u8 = 65;
 // A base with 64 bits is never valid.
 pub const VARINTS: u8 = BASE + 64;
+// We never write 63 bits either, `round` makes it 64.
+pub const REPEATS: u8 = BASE + 63;
 pub const STEP: u8 = 130;
+pub const SCALED: u8 = STEP + 64;
 pub const FIVE: u8 = 195;
 pub const THREE: u8 = 197;
 pub const PATCH: u8 = 199;
@@ -385,6 +389,8 @@ pub enum Mode {
     Digits { radix: u8, each: u8 },
     Patched { extra: u8 },
     Varints,
+    Scaled { divisor: u64 },
+    Repeats,
 }
 impl Mode {
     pub const FIVE: Self = Self::Digits { radix: 3, each: 5 };
@@ -400,7 +406,7 @@ impl Mode {
                 let each = usize::from(each);
                 Some(count / BLOCK * BLOCK.div_ceil(each) + (count % BLOCK).div_ceil(each))
             }
-            Self::Varints => None,
+            Self::Varints | Self::Scaled { divisor: _ } | Self::Repeats => None,
         }
     }
 }

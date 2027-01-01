@@ -30,15 +30,18 @@ macro_rules! sent_bytes {
 mod boxes;
 #[macro_use]
 mod fields;
+#[macro_use]
+mod numbers;
+mod fixed;
 #[cfg(feature = "jiff")]
 mod jiff;
 mod lists;
 mod maps;
-mod numbers;
 mod options;
 mod pak_bytes;
 mod refs;
 mod text;
 
+pub use fixed::PakFixed;
 pub use lists::{array, wrong_length};
 pub use pak_bytes::PakBytes;

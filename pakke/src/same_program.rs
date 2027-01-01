@@ -1,5 +1,5 @@
-//! For a page and its worker or other parts of the same program. Skips `max_len` and `max_items`. Never use this for
-//! untrusted bytes.
+//! Encodes and decodes messages within one program, e.g. between a page and its worker.
+//! Never use this for untrusted bytes because pakke skips `max_len` and `max_items`.
 
 use super::{
     Message, Pak, PakError,

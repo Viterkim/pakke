@@ -15,16 +15,22 @@ use core::{
 // Keep format 0 through 0.0.x.
 pub const FORMAT: usize = 0;
 
-/// Compare this when you connect. Two versions of pakke can agree on the [`shape`] and disagree
-/// on how to unpack a list, so the first line includes the version. Keep just the shape for files.
+/// The wire format version in [`protocol`]. It stays 0 through 0.0.x and any release can change
+/// the bytes, so use the same pakke on both ends.
 ///
-/// A tuple like `(ToServer, ToClient)` is a list of messages, each with its own limits.
+/// For saved files and rows, keep just the shape. [`load`](crate::load()) and
+/// [`old_shape`](crate::old_shape()) can still read older encodings.
+pub const WIRE_VERSION: u16 = 0;
+
+/// Compare `protocol::<(ToServer, ToClient)>()` on both ends when you connect.
+/// The first line is `pakke wire 0` (see [`WIRE_VERSION`]). The rest is the [`shape()`]
+/// of both messages, each with its own limits.
 pub fn protocol<T: Encode>() -> String {
-    format!("pakke {}\n{}", env!("CARGO_PKG_VERSION"), shape::<T>())
+    format!("pakke wire {WIRE_VERSION}\n{}", shape::<T>())
 }
 
 /// The types, fields and limits written by [`save`](crate::save()), as text.
-/// Use [`protocol`] to include the pakke version when you connect.
+/// Use [`protocol`] to include the [`WIRE_VERSION`] when you connect.
 ///
 /// A tuple like `(ToServer, ToClient)` is a list of messages, each with its own limits. `&str` and `String` match.
 /// Derived structs need the same name. For a handwritten `impl Encode` the shape includes the full module path and
@@ -332,7 +338,7 @@ struct Text {
     known: BTreeMap<String, usize>,
     paths: Vec<String>,
     is_cached: bool,
-    // Visiting every occurrence of a repeated nested type can take exponential time.
+    // Without caching, the work can grow exponentially with the depth of repeated nested types.
     described: BTreeMap<Described, (usize, Bits)>,
     numbers: BTreeMap<&'static str, usize>,
     roots: BTreeSet<String>,

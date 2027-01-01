@@ -20,12 +20,12 @@ impl PakSecretBytes {
         Self::default()
     }
 
-    /// You have to wipe the returned `Vec` yourself.
+    /// Returns the bytes without wiping them. You have to wipe the returned `Vec` yourself.
     pub fn into_unwiped_vec(mut self) -> Vec<u8> {
         mem::take(&mut self.0)
     }
 
-    /// Wipes the old buffer when it grows.
+    /// Appends `more` and wipes the old buffer if the allocation grows.
     pub fn extend_from_slice(&mut self, more: &[u8]) {
         let length = self.0.len() + more.len();
         if length > self.0.capacity() {
@@ -47,10 +47,10 @@ impl PakSecretBytes {
         self.0.clear();
     }
 
-    // Otherwise rustc suggests the slice's `to_vec`, which leaves an unwiped copy.
+    // Otherwise rustc suggests the slice's `to_vec`, which creates an unwiped copy.
     #[doc(hidden)]
     #[deprecated(
-        note = "there's a secret in these bytes, so a copy is a `PakSecretBytes` too. Make your field one, or write `into_unwiped_vec()` when you wipe them yourself"
+        note = "`to_vec()` copies secret bytes into another `PakSecretBytes`. Use `PakSecretBytes` for the field, or call `into_unwiped_vec()` and wipe the bytes yourself"
     )]
     pub fn to_vec(&self) -> Self {
         self.clone()
